@@ -138,9 +138,11 @@ export const useAuth = create<AuthState>()((set, get) => ({
   },
 
   register: async (data) => {
+    // device_id bilan — aks holda token qurilma sessiyasiga bog'lanmaydi
+    const dev = await getDeviceInfo();
     const r = await apiPost<{ user: User; access: string; refresh: string }>(
       "/auth/register/",
-      data,
+      { ...data, device_id: dev.id, device_name: dev.name },
       { auth: false }
     );
     await setTokens(r.access, r.refresh);

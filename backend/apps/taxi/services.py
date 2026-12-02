@@ -126,6 +126,7 @@ def aggregate_estimates(
     stops=None,
     searcher_key: str | None = None,
     live: bool = True,
+    wait_live: bool = True,
 ):
     """
     Barcha faol taxi xizmatlaridan parallel ravishda narxlarni so'raydi
@@ -133,6 +134,9 @@ def aggregate_estimates(
 
     OSRM dan haqiqiy yo'l masofasi va vaqtini bir marta oladi va barcha
     provayderlarga uzatadi.
+
+    wait_live=False (mobil ilova) — telefondagi real narx kutilmaydi: tayyori
+    (keshda) qo'shiladi, qolgani fonda o'lchanadi va `pending_live` da qaytadi.
     """
     all_services = list(TaxiService.objects.filter(is_active=True).order_by("sort_order"))
 
@@ -191,6 +195,7 @@ def aggregate_estimates(
     if not services:
         return {"results": [], "routes": [], "route": None, "region": None,
                 "unavailable_services": unavailable_services,
+                "pending_live": [], "pending_brands": [],
                 "start": {"lat": start_lat, "lng": start_lng},
                 "end": {"lat": end_lat, "lng": end_lng}}
 
@@ -232,6 +237,18 @@ def aggregate_estimates(
                 _mark_unavailable(p, "Real narx servisi o'chiq")
             providers.remove(p)
     live_started = time.monotonic()
+    live_quotes = {}
+    pending_live = []  # real narxi hali kelmagan (o'lchanayotgan) strict providerlar
+    if providers and not wait_live:
+        for p in providers:
+            q, state = live_yandex.peek_or_start(
+                searcher_key, start_lat, start_lng, end_lat, end_lng, p)
+            if q:
+                live_quotes[p] = q
+            elif p in strict and state in ("pending", "failed"):
+                # Xato bo'lsa ham "kutilmoqda": FAIL muddatidan keyin qayta uriniladi
+                pending_live.append(p)
+        providers = []
     if providers:
         live_pool = ThreadPoolExecutor(max_workers=len(providers))
         live_futures = {
@@ -280,6 +297,10 @@ def aggregate_estimates(
         ).exists()
         if already_saved_recently:
             save = False
+    # Progressiv rejimda yarim javob (real narxlar hali kelmagan) statistikaga
+    # yozilmaydi — to'liq javob (pending yo'q) birinchi kelganda bir marta yoziladi
+    if pending_live:
+        save = False
 
     # Ob-havo keshini bir marta isitamiz — parallel narx so'rovlari kesh'dan oladi
     wx_boost, wx_reason, wx_info = weather_surge()
@@ -298,7 +319,6 @@ def aggregate_estimates(
     # _, not_done = futures_wait(pending, timeout=..., return_when=FIRST_COMPLETED)
     # if not_done:
     #     futures_wait(not_done, timeout=min(..., settings.YANDEX_LIVE_EXTRA_WAIT))
-    live_quotes = {}
     if live_futures:
         # Faqat Yandex/WB kutiladi; Uklon tayyor bo'lsa olinadi, bo'lmasa fonda
         # tugab keshga tushadi va keyingi yangilanishda chiqadi
@@ -541,6 +561,13 @@ def aggregate_estimates(
             "probed_at": live_quotes["yandex"].get("probed_at"),
             "demand": live_quotes["yandex"].get("demand"),
         } if live_prices.get("yandex") else None,
+        # Real narxi hali o'lchanayotgan brendlar (progressive) — mijoz loading
+        # ko'rsatadi va bir necha soniyadan keyin qayta so'raydi
+        "pending_live": pending_live,
+        "pending_brands": sorted({
+            s.brand or s.name for s in live_services
+            if live_yandex.provider_of(s) in pending_live
+        }),
         # Qaysi brendlar narxi telefondan real olingani
         "live": {
             p: {"probed_at": q.get("probed_at"), "demand": q.get("demand") or ""}

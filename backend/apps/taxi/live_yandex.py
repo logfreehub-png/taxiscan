@@ -5,6 +5,7 @@ yoki sekin bo'lsa None qaytadi va o'sha brend narxi formula bilan hisoblanadi.
 """
 import hashlib
 import logging
+from concurrent.futures import ThreadPoolExecutor
 
 import requests
 from django.conf import settings
@@ -113,20 +114,68 @@ def get_quote(searcher_key, start_lat, start_lng, end_lat, end_lng,
     """
     if not is_enabled(provider):
         return None
-    route = ",".join(f"{x:.4f}" for x in (start_lat, start_lng, end_lat, end_lng))
-    key = "ylive:" + hashlib.sha1(
-        f"{provider}|{searcher_key or ''}|{route}".encode()).hexdigest()
+    key = _quote_key(searcher_key, start_lat, start_lng, end_lat, end_lng, provider)
     hit = cache.get(key)
     if hit == "fail":
         return None
     if hit:
         return hit  # ML arxiviga probed_at bo'yicha bir marta yoziladi
+    return _fetch_and_cache(key, start_lat, start_lng, end_lat, end_lng, provider)
+
+
+def _quote_key(searcher_key, start_lat, start_lng, end_lat, end_lng, provider) -> str:
+    route = ",".join(f"{x:.4f}" for x in (start_lat, start_lng, end_lat, end_lng))
+    return "ylive:" + hashlib.sha1(
+        f"{provider}|{searcher_key or ''}|{route}".encode()).hexdigest()
+
+
+def _fetch_and_cache(key, start_lat, start_lng, end_lat, end_lng, provider):
     quote = fetch_quote(start_lat, start_lng, end_lat, end_lng, provider)
     if quote:
         cache.set(key, quote, settings.YANDEX_LIVE_REUSE_SECONDS)
     else:
         cache.set(key, "fail", settings.YANDEX_LIVE_FAIL_SECONDS)
     return quote
+
+
+# Progressiv rejim: telefon so'rovi fonda ketadi, HTTP javob uni kutmaydi.
+# Telefon bitta — navbatni probe servisining o'zi tutadi, bu yerda faqat parallel
+# HTTP ulanishlar soni cheklanadi.
+_bg_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="live-quote")
+
+
+def _bg_fetch(key, start_lat, start_lng, end_lat, end_lng, provider):
+    try:
+        _fetch_and_cache(key, start_lat, start_lng, end_lat, end_lng, provider)
+    except Exception:
+        logger.exception("Live %s fon so'rovi yiqildi", provider)
+        cache.set(key, "fail", settings.YANDEX_LIVE_FAIL_SECONDS)
+    finally:
+        cache.delete(key + ":run")
+
+
+def peek_or_start(searcher_key, start_lat, start_lng, end_lat, end_lng,
+                  provider="yandex") -> tuple[dict | None, str]:
+    """Kutmasdan: tayyor real narx bo'lsa qaytaradi, bo'lmasa fonda so'rovni boshlaydi.
+
+    Holat: "ready" (narx bor), "pending" (telefon hozir o'lchayapti),
+    "failed" (oxirgi urinish muvaffaqiyatsiz — YANDEX_LIVE_FAIL_SECONDS dan keyin
+    keyingi so'rovda qayta uriniladi), "disabled".
+    Bir xil qidiruv uchun bir vaqtda faqat bitta fon so'rovi ketadi (":run" belgisi).
+    """
+    if not is_enabled(provider):
+        return None, "disabled"
+    key = _quote_key(searcher_key, start_lat, start_lng, end_lat, end_lng, provider)
+    hit = cache.get(key)
+    if hit == "fail":
+        return None, "failed"
+    if hit:
+        return hit, "ready"
+    http_timeout = (settings.UKLON_LIVE_HTTP_TIMEOUT if provider == "uklon"
+                    else settings.YANDEX_LIVE_HTTP_TIMEOUT)
+    if cache.add(key + ":run", 1, int(http_timeout) + 30):
+        _bg_pool.submit(_bg_fetch, key, start_lat, start_lng, end_lat, end_lng, provider)
+    return None, "pending"
 
 
 def prices_by_tier(quote: dict, provider: str = "yandex") -> dict[str, int]:

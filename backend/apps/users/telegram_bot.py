@@ -1,6 +1,6 @@
 import logging
-import random
 import re
+import secrets
 import time
 import requests
 from django.conf import settings
@@ -62,8 +62,10 @@ def handle_telegram_update(update: dict):
         contact_phone = normalize_phone(contact.get("phone_number", ""))
         contact_user_id = contact.get("user_id")
 
-        # Telegram o'z raqamini yuborganini tekshirish (xavfsizlik uchun)
-        if contact_user_id and contact_user_id != user_id:
+        # Telegram o'z raqamini yuborganini tekshirish (xavfsizlik uchun).
+        # `user_id`siz kontakt (Telegramda yo'q odamning kartochkasi) ham rad etiladi —
+        # aks holda istalgan raqamni "tasdiqlab", kodni olish mumkin edi.
+        if not contact_user_id or contact_user_id != user_id:
             send_telegram_message(
                 chat_id,
                 "⚠️ <b>Iltimos, faqat o'zingizning telefon raqamingizni ulashing!</b>\n"
@@ -75,7 +77,8 @@ def handle_telegram_update(update: dict):
         now = timezone.now()
         pv = (
             PhoneVerification.objects.filter(
-                phone=contact_phone,
+                # Ilova raqamni "+"siz ham saqlashi mumkin — ikkala ko'rinishda qidiramiz
+                phone__in=[contact_phone, contact_phone.lstrip("+")],
                 is_verified=False,
                 expires_at__gt=now,
             )
@@ -85,7 +88,7 @@ def handle_telegram_update(update: dict):
 
         if not pv:
             # Agar mavjud sessiya bo'lmasa, yangi tasdiqlash sessiyasi yaratamiz
-            code = f"{random.randint(100000, 999999)}"
+            code = f"{secrets.randbelow(900000) + 100000}"
             pv = PhoneVerification.objects.create(
                 phone=contact_phone,
                 code=code,

@@ -10,6 +10,7 @@ import { useTheme, radius } from "@/theme";
 import { apiGet, apiPost, getAccessToken } from "@/lib/api/client";
 import { API_BASE } from "@/lib/api/config";
 import { useAuth } from "@/store/auth";
+import { AnimatedModal } from "@/components/ui/motion";
 
 export interface Notif {
   id: number;
@@ -52,6 +53,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
   const [detail, setDetail] = useState<Notif | null>(null);
   const [banner, setBanner] = useState<Notif | null>(null);
   const seenTop = useRef<number | null>(null);
+  const seenIds = useRef<Set<number>>(new Set());
   const slide = useRef(new Animated.Value(-140)).current;
   const bannerTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -60,6 +62,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
       const raw = await apiGet<any>("/auth/notifications/");
       const list: Notif[] = Array.isArray(raw) ? raw : raw?.results ?? [];
       setItems(list);
+      seenIds.current = new Set(list.map((n) => n.id));
       setUnread(list.filter((n) => !n.is_read).length);
       if (list.length) seenTop.current = list[0].id;
     } catch { /* ignore */ }
@@ -93,23 +96,42 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
     let ws: WebSocket | null = null;
     let closedByUs = false;
     let retry: ReturnType<typeof setTimeout> | null = null;
+    // Qayta ulanish oralig'i: 4 s dan boshlab 2 baravardan, ko'pi bilan 2 daqiqa.
+    // ESKI: server rad etsa ham (sessiya bekor) har 4 s da cheksiz urinardi.
+    let backoff = 4000;
+    const scheduleRetry = () => {
+      if (closedByUs) return;
+      retry = setTimeout(connect, backoff);
+      backoff = Math.min(backoff * 2, 120_000);
+    };
     const connect = async () => {
+      if (closedByUs) return;
       const token = await getAccessToken();
-      if (!token) return;
-      const url = `${API_BASE.replace(/^http/, "ws")}/ws/notifications/?token=${encodeURIComponent(token)}`;
+      if (!token) return; // chiqilgan — qayta urinilmaydi
+      const url = `${API_BASE.replace(/^http/, "ws")}/ws/notifications/`;
       try {
-        ws = new WebSocket(url);
+        // Token URL'da emas, sarlavhada (URL server loglariga yoziladi).
+        // React Native WebSocket 3-argument orqali sarlavha qo'llaydi.
+        const RNWebSocket = WebSocket as any;
+        ws = new RNWebSocket(url, undefined, { headers: { Authorization: `Bearer ${token}` } }) as WebSocket;
+        ws.onopen = () => { backoff = 4000; };
         ws.onmessage = (e: any) => {
           try {
             const n: Notif = JSON.parse(e.data);
+            // Takroriy xabar unread sonini oshirmasin
+            if (!seenIds.current.has(n.id)) {
+              seenIds.current.add(n.id);
+              setUnread((u) => u + 1);
+            }
             setItems((prev) => [n, ...prev.filter((x) => x.id !== n.id)]);
-            setUnread((u) => u + 1);
             showBanner(n);
           } catch { /* ignore */ }
         };
-        ws.onclose = () => { if (!closedByUs) retry = setTimeout(connect, 4000); };
+        ws.onclose = scheduleRetry;
         ws.onerror = () => { try { ws?.close(); } catch { /* ignore */ } };
-      } catch { /* ignore */ }
+      } catch {
+        scheduleRetry();
+      }
     };
     connect();
 
@@ -185,9 +207,15 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
       </View>
 
       {/* RO'YXAT */}
-      <Modal visible={listOpen} animationType="slide" transparent onRequestClose={() => setListOpen(false)}>
-        <View style={styles.overlay}>
-          <View style={[styles.sheet, { backgroundColor: colors.bg, paddingBottom: insets.bottom + 16, maxHeight: "82%" }]}>
+      <AnimatedModal
+        visible={listOpen}
+        variant="sheet"
+        backdropColor="rgba(0,0,0,0.5)"
+        onRequestClose={() => setListOpen(false)}
+        onBackdropPress={() => setListOpen(false)}
+        contentStyle={{ maxHeight: "82%" }}
+      >
+          <View style={[styles.sheet, { backgroundColor: colors.bg, paddingBottom: insets.bottom + 16, flexShrink: 1 }]}>
             <View style={styles.sheetHead}>
               <Text style={{ color: colors.ink, fontSize: 18, fontWeight: "900" }}>Bildirishnomalar</Text>
               <Pressable onPress={() => setListOpen(false)} hitSlop={10}>
@@ -228,8 +256,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
               />
             )}
           </View>
-        </View>
-      </Modal>
+      </AnimatedModal>
 
       {/* BATAFSIL — alohida oyna */}
       <Modal visible={!!detail} animationType="slide" onRequestClose={() => setDetail(null)}>
@@ -276,7 +303,6 @@ const styles = StyleSheet.create({
   bannerAccent: { width: 4 },
   bannerInner: { flex: 1, flexDirection: "row", alignItems: "center", gap: 10, padding: 12 },
   bannerIcon: { width: 36, height: 36, borderRadius: 11, alignItems: "center", justifyContent: "center" },
-  overlay: { flex: 1, backgroundColor: "rgba(0,0,0,0.5)", justifyContent: "flex-end" },
   sheet: { borderTopLeftRadius: radius.xl, borderTopRightRadius: radius.xl, paddingHorizontal: 20, paddingTop: 16 },
   sheetHead: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginBottom: 12 },
   row: { flexDirection: "row", gap: 8, paddingVertical: 12, borderBottomWidth: StyleSheet.hairlineWidth, alignItems: "flex-start" },

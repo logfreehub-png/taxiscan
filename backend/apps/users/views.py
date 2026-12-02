@@ -1,5 +1,5 @@
-import random
 import re
+import secrets
 
 from rest_framework import generics, permissions, status
 from rest_framework.views import APIView
@@ -28,6 +28,67 @@ from .authentication import (
 from . import reminders as reminder_utils
 
 User = get_user_model()
+
+
+# ---------- Brute-force himoyasi ----------
+# Bitta telefon/foydalanuvchi uchun noto'g'ri urinishlar sanaladi (IP'dan qat'i nazar).
+MAX_FAILED_ATTEMPTS = 5
+ATTEMPT_WINDOW_SECONDS = 15 * 60
+# Ro'yxatdan o'tish: Telegram'da tasdiqlangandan keyin shu vaqt ichida yakunlanishi kerak
+REGISTER_VERIFY_WINDOW = timezone.timedelta(minutes=30)
+
+
+def _new_code() -> str:
+    """Kriptografik xavfsiz 6 xonali kod."""
+    return f"{secrets.randbelow(900000) + 100000}"
+
+
+def _digits(phone) -> str:
+    return re.sub(r"\D", "", str(phone or ""))
+
+
+def _attempt_key(kind: str, ident) -> str:
+    return f"failed:{kind}:{ident}"
+
+
+def _is_locked(kind: str, ident) -> bool:
+    return (cache.get(_attempt_key(kind, ident)) or 0) >= MAX_FAILED_ATTEMPTS
+
+
+def _register_failure(kind: str, ident) -> None:
+    key = _attempt_key(kind, ident)
+    if cache.add(key, 1, ATTEMPT_WINDOW_SECONDS):
+        return
+    try:
+        cache.incr(key)
+    except ValueError:  # kalit shu orada muddati tugadi
+        cache.set(key, 1, ATTEMPT_WINDOW_SECONDS)
+
+
+def _reset_failures(kind: str, ident) -> None:
+    cache.delete(_attempt_key(kind, ident))
+
+
+def _locked_response():
+    return Response(
+        {"detail": "Juda ko'p noto'g'ri urinish. 15 daqiqadan keyin qayta urinib ko'ring."},
+        status=status.HTTP_429_TOO_MANY_REQUESTS,
+    )
+
+
+def _pv_by_session(session_id, **filters):
+    """session_id bo'yicha PhoneVerification (noto'g'ri UUID formatida 500 emas, None)."""
+    if not session_id:
+        return None
+    try:
+        return PhoneVerification.objects.filter(session_id=session_id, **filters).first()
+    except Exception:  # ValidationError: UUID emas
+        return None
+
+
+def _expose_debug_code() -> bool:
+    """Kodni javobda qaytarish faqat lokal sinov uchun (EXPOSE_DEBUG_CODES=True + DEBUG)."""
+    return bool(getattr(settings, "EXPOSE_DEBUG_CODES", False))
 
 
 class NotificationListView(generics.ListAPIView):
@@ -80,6 +141,9 @@ class PushTokenView(APIView):
         if request.user.expo_push_token != token:
             request.user.expo_push_token = token
             request.user.save(update_fields=["expo_push_token"])
+        # Bitta telefon — bitta egasi: shu telefonda oldin kirgan boshqa akkauntlardan
+        # token olib tashlanadi (aks holda ularning push xabarlari ham shu telefonga kelardi)
+        User.objects.filter(expo_push_token=token).exclude(pk=request.user.pk).update(expo_push_token="")
         return Response({"detail": "Saqlandi"})
 
 
@@ -120,7 +184,7 @@ class PasswordResetRequestView(APIView):
 
     def post(self, request):
         user = request.user
-        code = f"{random.randint(0, 999999):06d}"
+        code = _new_code()
         cache.set(_pwreset_key(user.id), code, timeout=600)
 
         if user.email:
@@ -141,8 +205,8 @@ class PasswordResetRequestView(APIView):
             print(f"[PWRESET] {user.phone} uchun kod: {code}")
 
         resp = {"detail": "Tasdiqlash kodi yuborildi", "channel": channel, "sent_to": sent_to}
-        # Faqat DEBUG rejimida kodni qaytaramiz (sinov uchun)
-        if settings.DEBUG:
+        # Faqat lokal sinovda kodni qaytaramiz
+        if _expose_debug_code():
             resp["debug_code"] = code
         return Response(resp)
 
@@ -157,11 +221,15 @@ class PasswordResetConfirmView(APIView):
         new_password = request.data.get("new_password", "")
         new_password2 = request.data.get("new_password2", "")
 
+        if _is_locked("pwreset", user.id):
+            return _locked_response()
         saved = cache.get(_pwreset_key(user.id))
         if not saved:
             return Response({"detail": "Kod muddati tugagan. Qaytadan so'rang."}, status=status.HTTP_400_BAD_REQUEST)
-        if code != saved:
+        if not secrets.compare_digest(code, saved):
+            _register_failure("pwreset", user.id)
             return Response({"code": "Kod noto'g'ri"}, status=status.HTTP_400_BAD_REQUEST)
+        _reset_failures("pwreset", user.id)
         if len(new_password) < 6:
             return Response({"new_password": "Parol kamida 6 ta belgidan iborat bo'lsin"}, status=status.HTTP_400_BAD_REQUEST)
         if new_password != new_password2:
@@ -200,6 +268,7 @@ def _find_user_by_phone(phone):
 class DeleteAccountLookupView(APIView):
     """Telefon raqam bo'yicha hisobni qidiradi (o'chirishdan oldingi 1-qadam)."""
     permission_classes = [permissions.AllowAny]
+    throttle_scope = "auth"
 
     def post(self, request):
         phone = _normalize_phone(request.data.get("phone"))
@@ -208,60 +277,111 @@ class DeleteAccountLookupView(APIView):
         user = _find_user_by_phone(phone)
         if not user:
             return Response({"found": False})
+        # Login talab qilinmaydi — begona odam to'liq ismni ko'rmasin
         return Response({
             "found": True,
-            "full_name": user.full_name,
+            "full_name": _mask_name(user.full_name),
             "phone": _mask_phone(user.phone),
             "role": user.get_role_display(),
         })
 
 
+def _mask_name(full_name):
+    """'Ali Valiyev' -> 'A** V******'."""
+    parts = (full_name or "").split()
+    return " ".join(p[0] + "*" * (len(p) - 1) for p in parts)
+
+
+def _check_delete_password(request):
+    """(user, error_response) — telefon+parolni tekshiradi, urinishlar cheklangan."""
+    phone = _normalize_phone(request.data.get("phone"))
+    password = request.data.get("password") or ""
+    ident = _digits(phone)
+    if ident and _is_locked("password", ident):
+        return None, _locked_response()
+    user = _find_user_by_phone(phone)
+    if not user or not user.check_password(password):
+        if ident:
+            _register_failure("password", ident)
+        return None, Response({"valid": False, "detail": "Parol noto'g'ri"}, status=status.HTTP_400_BAD_REQUEST)
+    _reset_failures("password", ident)
+    return user, None
+
+
 class DeleteAccountVerifyView(APIView):
     """Parolni tekshiradi (o'chirishdan oldingi 2-qadam)."""
     permission_classes = [permissions.AllowAny]
+    throttle_scope = "auth"
 
     def post(self, request):
-        phone = _normalize_phone(request.data.get("phone"))
-        password = request.data.get("password") or ""
-        user = _find_user_by_phone(phone)
-        if not user or not user.check_password(password):
-            return Response({"valid": False, "detail": "Parol noto'g'ri"}, status=status.HTTP_400_BAD_REQUEST)
+        user, err = _check_delete_password(request)
+        if err:
+            return err
         return Response({"valid": True})
 
 
 class DeleteAccountConfirmView(APIView):
     """Parolni qayta tekshirib, hisobni butunlay o'chiradi (yakuniy qadam)."""
     permission_classes = [permissions.AllowAny]
+    throttle_scope = "auth"
 
     def post(self, request):
-        phone = _normalize_phone(request.data.get("phone"))
-        password = request.data.get("password") or ""
-        user = _find_user_by_phone(phone)
-        if not user or not user.check_password(password):
-            return Response({"detail": "Parol noto'g'ri"}, status=status.HTTP_400_BAD_REQUEST)
+        user, err = _check_delete_password(request)
+        if err:
+            return err
         user.delete()
         return Response({"detail": "Hisobingiz butunlay o'chirildi"}, status=status.HTTP_200_OK)
+
+
+def _verified_register_session(request):
+    """(pv, error_response) — ro'yxatdan o'tish uchun telefon Telegram orqali tasdiqlangan bo'lishi shart.
+
+    Sessiya shu raqamga tegishli, maqsadi `register`, tasdiqlangan va yaqinda
+    tasdiqlangan bo'lishi kerak. Aks holda istalgan raqamni tasdiqsiz ro'yxatdan
+    o'tkazish yoki boshqa birovning Telegram'ini bog'lab olish mumkin edi.
+    """
+    pv = _pv_by_session(
+        request.data.get("session_id"),
+        purpose=PhoneVerificationPurpose.REGISTER,
+        is_verified=True,
+    )
+    if not pv or _digits(pv.phone) != _digits(_normalize_phone(request.data.get("phone"))):
+        return None, Response(
+            {"detail": "Avval telefon raqamingizni Telegram orqali tasdiqlang."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    if not pv.verified_at or timezone.now() - pv.verified_at > REGISTER_VERIFY_WINDOW:
+        return None, Response(
+            {"detail": "Tasdiqlash muddati tugagan. Raqamni qaytadan tasdiqlang."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    return pv, None
+
+
+def _attach_telegram(user, pv):
+    """Tasdiqlash sessiyasidagi Telegram ma'lumotlarini foydalanuvchiga bog'lab, sessiyani o'chiradi."""
+    if pv.telegram_user_id:
+        user.telegram_id = pv.telegram_user_id
+    if pv.telegram_username:
+        user.telegram_username = pv.telegram_username
+    user.save(update_fields=["telegram_id", "telegram_username"])
+    pv.delete()  # bir sessiya bilan faqat bitta akkaunt
 
 
 class RegisterView(generics.CreateAPIView):
     queryset = User.objects.all()
     serializer_class = RegisterSerializer
     permission_classes = [permissions.AllowAny]
+    throttle_scope = "register"
 
     def create(self, request, *args, **kwargs):
+        pv, err = _verified_register_session(request)
+        if err:
+            return err
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         user = serializer.save()
-
-        session_id = request.data.get("session_id")
-        if session_id:
-            pv = PhoneVerification.objects.filter(session_id=session_id, is_verified=True).first()
-            if pv:
-                if pv.telegram_user_id:
-                    user.telegram_id = pv.telegram_user_id
-                if pv.telegram_username:
-                    user.telegram_username = pv.telegram_username
-                user.save(update_fields=["telegram_id", "telegram_username"])
+        _attach_telegram(user, pv)
 
         tokens = issue_tokens(
             user, request,
@@ -281,16 +401,25 @@ class RegisterView(generics.CreateAPIView):
 
 
 def _check_credentials(request):
-    """Telefon + parolni tekshiradi. (user, error_response) qaytaradi."""
+    """Telefon + parolni tekshiradi. (user, error_response) qaytaradi.
+
+    Bitta raqamga 15 daqiqada 5 tadan ko'p noto'g'ri parol — vaqtincha bloklanadi.
+    """
+    ident = _digits(request.data.get("phone"))
+    if ident and _is_locked("password", ident):
+        return None, _locked_response()
     ser = PhoneTokenObtainPairSerializer(
         data={"phone": request.data.get("phone"), "password": request.data.get("password")}
     )
     try:
         ser.is_valid(raise_exception=True)
     except Exception:
+        if ident:
+            _register_failure("password", ident)
         return None, Response(
             {"detail": "Telefon yoki parol noto'g'ri"}, status=status.HTTP_401_UNAUTHORIZED
         )
+    _reset_failures("password", ident)
     return ser.user, None
 
 
@@ -303,6 +432,7 @@ class LoginView(APIView):
     """
     permission_classes = [permissions.AllowAny]
     authentication_classes = []
+    throttle_scope = "auth"
 
     def post(self, request):
         user, err = _check_credentials(request)
@@ -333,6 +463,7 @@ class ForceLoginRequestView(APIView):
     """"Ha, chiqarib yuboraman" — Telegramga tasdiqlash kodi yuboriladi."""
     permission_classes = [permissions.AllowAny]
     authentication_classes = []
+    throttle_scope = "code_send"
 
     def post(self, request):
         user, err = _check_credentials(request)
@@ -342,7 +473,7 @@ class ForceLoginRequestView(APIView):
         PhoneVerification.objects.filter(
             phone=user.phone, purpose=PhoneVerificationPurpose.LOGIN, is_verified=False
         ).delete()
-        code = f"{random.randint(100000, 999999)}"
+        code = _new_code()
         pv = PhoneVerification.objects.create(
             phone=user.phone,
             code=code,
@@ -370,7 +501,7 @@ class ForceLoginRequestView(APIView):
             "bot_username": bot_username,
             "expires_in": 600,
         }
-        if settings.DEBUG:
+        if _expose_debug_code():
             resp["debug_code"] = code
         return Response(resp)
 
@@ -379,6 +510,7 @@ class ForceLoginConfirmView(APIView):
     """Kod to'g'ri bo'lsa — eski qurilmalar chiqariladi va shu qurilmaga kirish beriladi."""
     permission_classes = [permissions.AllowAny]
     authentication_classes = []
+    throttle_scope = "code_check"
 
     def post(self, request):
         user, err = _check_credentials(request)
@@ -386,18 +518,19 @@ class ForceLoginConfirmView(APIView):
             return err
         session_id = request.data.get("session_id")
         code = (request.data.get("code") or "").strip()
-        pv = None
-        if session_id:
-            pv = PhoneVerification.objects.filter(
-                session_id=session_id, purpose=PhoneVerificationPurpose.LOGIN
-            ).first()
+        ident = _digits(user.phone)
+        if _is_locked("code", ident):
+            return _locked_response()
+        pv = _pv_by_session(session_id, purpose=PhoneVerificationPurpose.LOGIN)
 
         if not pv or pv.phone != user.phone:
             return Response({"detail": "Tasdiqlash sessiyasi topilmadi"}, status=status.HTTP_404_NOT_FOUND)
         if pv.is_expired:
             return Response({"detail": "Kod muddati tugagan. Qaytadan yuboring."}, status=status.HTTP_400_BAD_REQUEST)
-        if pv.code != code:
+        if not secrets.compare_digest(pv.code, code):
+            _register_failure("code", ident)
             return Response({"detail": "Tasdiqlash kodi noto'g'ri"}, status=status.HTTP_400_BAD_REQUEST)
+        _reset_failures("code", ident)
 
         if pv.telegram_user_id and not user.telegram_id:
             user.telegram_id = pv.telegram_user_id
@@ -428,6 +561,14 @@ class LogoutView(APIView):
             DeviceSession.objects.filter(sid=sid, revoked_at__isnull=True).update(
                 revoked_at=timezone.now(), revoke_reason="logout"
             )
+        # Chiqilgan telefonga push xabarlar kelmasin. Boshqa faol sessiya qolgan bo'lsa
+        # (admin bir nechta qurilmada) — token tegilmaydi; yangi kirishda ilova uni qayta yuboradi.
+        still_active = DeviceSession.objects.filter(
+            user=request.user, revoked_at__isnull=True
+        ).exists()
+        if request.user.expo_push_token and not still_active:
+            request.user.expo_push_token = ""
+            request.user.save(update_fields=["expo_push_token"])
         return Response({"detail": "Chiqildi"})
 
 
@@ -457,12 +598,12 @@ class SimpleRegisterView(generics.CreateAPIView):
     """Telefon + parol bilan tezkor ro'yxatdan o'tish (profile keyin to'ldiriladi)."""
     permission_classes = [permissions.AllowAny]
     serializer_class = RegisterSerializer
+    throttle_scope = "register"
 
     def create(self, request, *args, **kwargs):
-        session_id = request.data.get("session_id")
-        pv = None
-        if session_id:
-            pv = PhoneVerification.objects.filter(session_id=session_id, is_verified=True).first()
+        pv, err = _verified_register_session(request)
+        if err:
+            return err
 
         # Faqat phone, password, role majburiy
         data = {
@@ -478,13 +619,8 @@ class SimpleRegisterView(generics.CreateAPIView):
         serializer.is_valid(raise_exception=True)
         user = serializer.save()
 
-        # Agar Telegram orqali tasdiqlangan bo'lsa, telegram ma'lumotlarini bog'laymiz
-        if pv:
-            if pv.telegram_user_id:
-                user.telegram_id = pv.telegram_user_id
-            if pv.telegram_username:
-                user.telegram_username = pv.telegram_username
-            user.save(update_fields=["telegram_id", "telegram_username"])
+        # Telegram orqali tasdiqlangan — telegram ma'lumotlarini bog'laymiz
+        _attach_telegram(user, pv)
 
         tokens = issue_tokens(
             user, request,
@@ -507,11 +643,18 @@ class SimpleRegisterView(generics.CreateAPIView):
 class SendVerificationCodeView(APIView):
     """Telegram bot orqali tasdiqlash sessiyasini boshlash."""
     permission_classes = [permissions.AllowAny]
+    throttle_scope = "code_send"
+
+    # Bu endpoint orqali faqat shu maqsadlar (LOGIN — force-login endpointi orqali)
+    ALLOWED_PURPOSES = (PhoneVerificationPurpose.REGISTER, PhoneVerificationPurpose.PASSWORD_RESET)
 
     def post(self, request):
         raw_phone = request.data.get("phone", "")
         purpose = request.data.get("purpose", PhoneVerificationPurpose.REGISTER)
         phone = _normalize_phone(raw_phone)
+
+        if purpose not in self.ALLOWED_PURPOSES:
+            return Response({"detail": "Noto'g'ri so'rov"}, status=status.HTTP_400_BAD_REQUEST)
 
         if not phone or len(re.sub(r"\D", "", phone)) < 9:
             return Response(
@@ -539,7 +682,7 @@ class SendVerificationCodeView(APIView):
         PhoneVerification.objects.filter(phone=phone, is_verified=False).delete()
 
         # Yangi 6 xonali tasdiqlash kodi
-        code = f"{random.randint(100000, 999999)}"
+        code = _new_code()
         pv = PhoneVerification.objects.create(
             phone=phone,
             code=code,
@@ -568,26 +711,38 @@ class SendVerificationCodeView(APIView):
             "bot_username": bot_username,
             "expires_in": 600,
         }
-        if settings.DEBUG:
+        if _expose_debug_code():
             resp["debug_code"] = code
 
         return Response(resp, status=status.HTTP_200_OK)
 
 
+def _find_pv(session_id, phone, **filters):
+    """session_id (asosiy) yoki telefon bo'yicha eng so'nggi tasdiqlash sessiyasi."""
+    if session_id:
+        return _pv_by_session(session_id, **filters)
+    if phone:
+        return (
+            PhoneVerification.objects.filter(phone=phone, **filters)
+            .order_by("-created_at").first()
+        )
+    return None
+
+
 class VerifyPhoneCodeView(APIView):
     """6 xonali kodni tekshirish."""
     permission_classes = [permissions.AllowAny]
+    throttle_scope = "code_check"
 
     def post(self, request):
         session_id = request.data.get("session_id")
         code = (request.data.get("code") or "").strip()
         phone = _normalize_phone(request.data.get("phone", ""))
 
-        pv = None
-        if session_id:
-            pv = PhoneVerification.objects.filter(session_id=session_id).first()
-        elif phone:
-            pv = PhoneVerification.objects.filter(phone=phone, code=code).order_by("-created_at").first()
+        pv = _find_pv(session_id, phone)
+
+        if pv and _is_locked("code", _digits(pv.phone)):
+            return _locked_response()
 
         if not pv:
             return Response(
@@ -602,11 +757,13 @@ class VerifyPhoneCodeView(APIView):
             )
 
         # Kod har doim mos kelishi shart (Telegram kontakt ulashgani kodni o'zi tasdiqlamaydi)
-        if pv.code != code:
+        if not secrets.compare_digest(pv.code, code):
+            _register_failure("code", _digits(pv.phone))
             return Response(
                 {"detail": "Tasdiqlash kodi noto'g'ri"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        _reset_failures("code", _digits(pv.phone))
 
         pv.is_verified = True
         pv.verified_at = timezone.now()
@@ -631,30 +788,32 @@ class CheckVerificationStatusView(APIView):
         session_id = request.query_params.get("session_id")
         phone = _normalize_phone(request.query_params.get("phone", ""))
 
-        pv = None
-        if session_id:
-            pv = PhoneVerification.objects.filter(session_id=session_id).first()
-        elif phone:
-            pv = PhoneVerification.objects.filter(phone=phone).order_by("-created_at").first()
+        pv = _find_pv(session_id, phone)
 
         if not pv:
             return Response({"verified": False, "found": False})
 
-        return Response({
+        resp = {
             "found": True,
             "verified": pv.is_verified,
             # Telegram bot kodni yuborganmi (kontakt ulashilgan) — ilova kod kiritish oynasiga o'tadi
             "code_sent": bool(pv.telegram_user_id) or pv.is_verified,
             "is_expired": pv.is_expired,
-            "session_id": str(pv.session_id),
-            "phone": pv.phone,
-            "code": pv.code if settings.DEBUG else None,
-        })
+            "code": pv.code if _expose_debug_code() else None,
+        }
+        # session_id faqat uni allaqachon bilgan mijozga qaytariladi. Telefon bo'yicha
+        # so'ralsa bermaymiz — aks holda begona odam boshqaning tasdiqlangan
+        # sessiyasini olib, uning raqamini o'zi ro'yxatdan o'tkazib qo'yishi mumkin edi.
+        if session_id:
+            resp["session_id"] = str(pv.session_id)
+            resp["phone"] = pv.phone
+        return Response(resp)
 
 
 class PhonePasswordResetConfirmView(APIView):
     """Telefon raqam Telegram orqali tasdiqlanganidan so'ng yangi parol o'rnatish."""
     permission_classes = [permissions.AllowAny]
+    throttle_scope = "code_check"
 
     def post(self, request):
         session_id = request.data.get("session_id")
@@ -668,20 +827,24 @@ class PhonePasswordResetConfirmView(APIView):
         if new_password != new_password2:
             return Response({"detail": "Parollar mos kelmaydi"}, status=status.HTTP_400_BAD_REQUEST)
 
-        pv = None
-        if session_id:
-            pv = PhoneVerification.objects.filter(session_id=session_id).first()
-        elif phone:
-            pv = PhoneVerification.objects.filter(phone=phone, code=code).order_by("-created_at").first()
+        # Faqat parolni tiklash uchun ochilgan sessiya (ro'yxatdan o'tish yoki
+        # Telegram bot yaratgan sessiya bilan parol almashtirib bo'lmaydi)
+        pv = _find_pv(session_id, phone, purpose=PhoneVerificationPurpose.PASSWORD_RESET)
 
         if not pv:
             return Response({"detail": "Tasdiqlash sessiyasi topilmadi"}, status=status.HTTP_404_NOT_FOUND)
 
+        ident = _digits(pv.phone)
+        if _is_locked("code", ident):
+            return _locked_response()
+
         if pv.is_expired:
             return Response({"detail": "Tasdiqlash kodi muddati tugagan"}, status=status.HTTP_400_BAD_REQUEST)
 
-        if pv.code != code:
+        if not secrets.compare_digest(pv.code, code):
+            _register_failure("code", ident)
             return Response({"detail": "Tasdiqlash kodi noto'g'ri"}, status=status.HTTP_400_BAD_REQUEST)
+        _reset_failures("code", ident)
 
         user = _find_user_by_phone(pv.phone)
         if not user:

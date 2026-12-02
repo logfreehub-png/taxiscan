@@ -16,6 +16,10 @@ import { useRouter } from "expo-router";
 import { useI18n } from "@/i18n";
 
 import { LanguageSwitchPill } from "@/components/LanguageSelectModal";
+import { AnimatedModal } from "@/components/ui/motion";
+
+/** Payme to'lov holatini fon rejimida so'rash muddati. */
+const POLL_LIMIT_MS = 10 * 60 * 1000;
 
 export function BillingScreen() {
   const { colors } = useTheme();
@@ -49,6 +53,8 @@ export function BillingScreen() {
   const pulseScale = pulse.interpolate({ inputRange: [0, 1], outputRange: [0.85, 1.25] });
   const pulseOpacity = pulse.interpolate({ inputRange: [0, 1], outputRange: [0.6, 1] });
 
+  const [loadError, setLoadError] = useState<string | null>(null);
+
   const load = async () => {
     try {
       const [s, tData] = await Promise.all([
@@ -57,9 +63,11 @@ export function BillingScreen() {
       ]);
       setSub(s);
       setTxns(tData.results || []);
+      setLoadError(null);
       await useAuth.getState().loadMe().catch(() => {});
-    } catch {
-      /* ignore */
+    } catch (err: any) {
+      // ESKI: xato yutib yuborilardi — ekran bo'sh qolib, sababi ko'rinmasdi
+      setLoadError(err?.data?.detail || err?.message || t("common.error"));
     } finally {
       setLoading(false);
     }
@@ -72,10 +80,14 @@ export function BillingScreen() {
   // Payme ilovasiga o'tib kelgach, ilovaga qaytilganda to'lov holatini tekshirish
   useEffect(() => {
     if (!pendingOrderId) return;
+    let done = false;
+    const startedAt = Date.now();
     const checkStatus = async () => {
+      if (done) return;
       try {
         const res = await apiGet<{ paid: boolean }>(`/billing/payme/status/?order_id=${pendingOrderId}`);
-        if (res.paid) {
+        if (res.paid && !done) {
+          done = true;
           setPendingOrderId(null);
           await load();
           Alert.alert(t("common.ready"), t("billing.paymentSuccess"));
@@ -85,7 +97,16 @@ export function BillingScreen() {
       }
     };
 
-    const interval = setInterval(checkStatus, 3000);
+    // Har 3 s da so'raymiz, lekin ko'pi bilan 10 daqiqa (ESKI: to'lanmasa ekran ochiq
+    // turgan butun vaqt davomida cheksiz so'rov ketardi). Keyin faqat ilovaga
+    // qaytilganda (AppState active) bir marta tekshiriladi.
+    const interval = setInterval(() => {
+      if (Date.now() - startedAt > POLL_LIMIT_MS) {
+        clearInterval(interval);
+        return;
+      }
+      checkStatus();
+    }, 3000);
     const subscription = AppState.addEventListener("change", (nextAppState) => {
       if (nextAppState === "active") {
         checkStatus();
@@ -93,6 +114,7 @@ export function BillingScreen() {
     });
 
     return () => {
+      done = true;
       clearInterval(interval);
       subscription.remove();
     };
@@ -204,6 +226,14 @@ export function BillingScreen() {
         onBack={() => router.back()}
         right={<LanguageSwitchPill />}
       />
+
+      {loadError ? (
+        <Pressable onPress={load} style={[styles.loadError, { borderColor: colors.line }]}>
+          <Ionicons name="alert-circle" size={16} color="#EF4444" />
+          <Text style={[styles.loadErrorTxt, { color: colors.ink }]} numberOfLines={2}>{loadError}</Text>
+          <Ionicons name="refresh" size={16} color={colors.inkMuted} />
+        </Pressable>
+      ) : null}
 
       <View style={[styles.premium, { backgroundColor: colors.black }]}>
         <View style={styles.premiumHead}>
@@ -410,21 +440,28 @@ function PaymeModal({
   const { t } = useI18n();
   const insets = useSafeAreaInsets();
 
+  // Interval va WebView navigatsiyasi ikkalasi ham to'lovni ko'rishi mumkin —
+  // onPaid faqat BIR marta chaqirilsin (ESKI: alert ikki marta chiqardi)
+  const paidRef = useRef(false);
+  const checkPaid = async () => {
+    if (!checkout || paidRef.current) return;
+    try {
+      const s = await apiGet<{ paid: boolean }>(
+        `/billing/payme/status/?order_id=${checkout.order_id}`
+      );
+      if (s.paid && !paidRef.current) {
+        paidRef.current = true;
+        onPaid();
+      }
+    } catch {
+      /* ignore */
+    }
+  };
+
   useEffect(() => {
     if (!checkout) return;
-    const timer = setInterval(async () => {
-      try {
-        const s = await apiGet<{ paid: boolean }>(
-          `/billing/payme/status/?order_id=${checkout.order_id}`
-        );
-        if (s.paid) {
-          clearInterval(timer);
-          onPaid();
-        }
-      } catch {
-        /* ignore */
-      }
-    }, 3000);
+    paidRef.current = false;
+    const timer = setInterval(checkPaid, 3000);
     return () => clearInterval(timer);
   }, [checkout]);
 
@@ -454,18 +491,9 @@ function PaymeModal({
                 </Text>
               </View>
             )}
-            onNavigationStateChange={async (navState) => {
+            onNavigationStateChange={(navState) => {
               if (navState.url && (navState.url.includes("success") || navState.url.includes("taxiscan"))) {
-                try {
-                  const s = await apiGet<{ paid: boolean }>(
-                    `/billing/payme/status/?order_id=${checkout.order_id}`
-                  );
-                  if (s.paid) {
-                    onPaid();
-                  }
-                } catch {
-                  /* ignore */
-                }
+                checkPaid();
               }
             }}
             style={{ flex: 1 }}
@@ -495,9 +523,14 @@ function SelectPaymentModal({
   const insets = useSafeAreaInsets();
 
   return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
-      <Pressable style={styles.modalOverlay} onPress={onClose}>
-        <Pressable style={[styles.methodModalContent, { backgroundColor: colors.black, paddingBottom: insets.bottom + 20 }]} onPress={(e) => e.stopPropagation()}>
+    <AnimatedModal
+      visible={visible}
+      variant="sheet"
+      backdropColor="rgba(0,0,0,0.7)"
+      onRequestClose={onClose}
+      onBackdropPress={onClose}
+    >
+        <View style={[styles.methodModalContent, { backgroundColor: colors.black, paddingBottom: insets.bottom + 20 }]}>
           <View style={styles.modalIndicator} />
           
           <View style={styles.methodModalHeader}>
@@ -568,13 +601,23 @@ function SelectPaymentModal({
               <Text style={styles.comingBadgeTxt}>{t("billing.soonLabel")}</Text>
             </View>
           </View>
-        </Pressable>
-      </Pressable>
-    </Modal>
+        </View>
+    </AnimatedModal>
   );
 }
 
 const styles = StyleSheet.create({
+  loadError: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    marginBottom: 12,
+  },
+  loadErrorTxt: { flex: 1, fontSize: 13, fontWeight: "600" },
   premium: { borderRadius: radius.lg, padding: 18 },
   premiumHead: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
   premiumLabel: { flexDirection: "row", alignItems: "center", gap: 6 },
@@ -683,11 +726,6 @@ const styles = StyleSheet.create({
     backgroundColor: "rgba(255,255,255,0.06)",
     borderWidth: 1,
     borderColor: "rgba(255,255,255,0.15)",
-  },
-  modalOverlay: {
-    flex: 1,
-    backgroundColor: "rgba(0,0,0,0.7)",
-    justifyContent: "flex-end",
   },
   methodModalContent: {
     borderTopLeftRadius: 24,

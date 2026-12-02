@@ -9,7 +9,6 @@ import {
   Image,
   KeyboardAvoidingView,
   Platform,
-  Alert,
 } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import * as ImagePicker from "expo-image-picker";
@@ -19,6 +18,8 @@ import { useTheme, radius } from "@/theme";
 import { useAuth } from "@/store/auth";
 import { Button } from "@/components/ui/Button";
 import { Field } from "@/components/ui/Input";
+import { showAlert } from "@/components/ui/AppAlert";
+import { AnimatedModal } from "@/components/ui/motion";
 import { apiPatch, apiUpload } from "@/lib/api/client";
 
 /** "Keyinroq" bosilgandan keyin eslatma qayta chiqish oralig'i */
@@ -92,18 +93,20 @@ export function ProfileCompletePrompt() {
     timer.current = setTimeout(() => {
       if (!useAuth.getState().user?.profile_completed) setAskOpen(true);
     }, REMIND_AFTER_MS);
-    Alert.alert(
-      "Ma'lumotlaringizni to'ldiring",
-      "Profilingiz to'liq emas. Istalgan vaqtda menyudagi «Ma'lumotlarni to'ldirish» bo'limidan to'ldirishingiz mumkin."
-    );
+    showAlert({
+      variant: "info",
+      title: "Ma'lumotlaringizni to'ldiring",
+      message:
+        "Profilingiz to'liq emas. Istalgan vaqtda menyudagi «Ma'lumotlarni to'ldirish» bo'limidan to'ldirishingiz mumkin.",
+      buttons: [{ text: "Tushunarli" }],
+    });
   };
 
   if (!needs) return null;
 
   return (
     <>
-      <Modal visible={askOpen && !formOpen} transparent animationType="fade" onRequestClose={later}>
-        <View style={styles.backdrop}>
+      <AnimatedModal visible={askOpen && !formOpen} variant="dialog" onRequestClose={later}>
           <View style={[styles.askCard, { backgroundColor: colors.card, borderColor: colors.line }]}>
             <View style={[styles.askIcon, { backgroundColor: colors.brand }]}>
               <Ionicons name="person-add-outline" size={30} color="#0F1216" />
@@ -123,8 +126,7 @@ export function ProfileCompletePrompt() {
               <Button title="Keyinroq" variant="outline" onPress={later} />
             </View>
           </View>
-        </View>
-      </Modal>
+      </AnimatedModal>
 
       <ProfileCompleteForm visible={formOpen} onClose={closeForm} onLater={later} />
     </>
@@ -208,7 +210,12 @@ function ProfileCompleteForm({
       }
       await loadMe().catch(() => {});
       onClose();
-      Alert.alert("Rahmat!", "Ma'lumotlaringiz saqlandi.");
+      showAlert({
+        variant: "success",
+        title: "Rahmat!",
+        message: "Ma'lumotlaringiz saqlandi.",
+        buttons: [{ text: "Yaxshi" }],
+      });
     } catch (err: any) {
       const d = err?.data || {};
       const next: Record<string, string> = {};
@@ -327,7 +334,6 @@ function ProfileCompleteForm({
 }
 
 const styles = StyleSheet.create({
-  backdrop: { flex: 1, backgroundColor: "rgba(0,0,0,0.6)", justifyContent: "center", padding: 20 },
   askCard: { borderRadius: radius.lg, borderWidth: 1, padding: 22, alignItems: "center", gap: 10 },
   askIcon: { width: 64, height: 64, borderRadius: 32, alignItems: "center", justifyContent: "center" },
   askTitle: { fontSize: 20, fontWeight: "900", textAlign: "center" },

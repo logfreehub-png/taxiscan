@@ -26,8 +26,19 @@ def _user_from_token(token: str):
 
 class NotificationConsumer(AsyncWebsocketConsumer):
     async def connect(self):
-        qs = parse_qs(self.scope.get("query_string", b"").decode())
-        token = (qs.get("token") or [""])[0]
+        # Token avval Authorization sarlavhasidan (mobil ilova shunday yuboradi —
+        # URL'dagi token server/proksi loglariga tushib qolardi). Eski ilova
+        # versiyalari va brauzer uchun ?token= ham qabul qilinadi.
+        token = ""
+        for name, value in self.scope.get("headers", []):
+            if name == b"authorization":
+                auth = value.decode()
+                if auth.lower().startswith("bearer "):
+                    token = auth[7:].strip()
+                break
+        if not token:
+            qs = parse_qs(self.scope.get("query_string", b"").decode())
+            token = (qs.get("token") or [""])[0]
         self.user = await _user_from_token(token)
         if not self.user:
             await self.close()

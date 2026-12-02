@@ -50,7 +50,7 @@ class SiteSettingForm(forms.ModelForm):
 class SiteSettingAdmin(admin.ModelAdmin):
     """Sayt ko'rinishi — singleton (bitta yozuv). Admin brend rangi + kun/tun ni boshqaradi."""
     form = SiteSettingForm
-    list_display = ("__str__", "brand_color", "default_theme", "updated_at")
+    list_display = ("__str__", "brand_color", "default_theme", "android_min_version", "updated_at")
     readonly_fields = ("updated_at",)
 
     def has_add_permission(self, request):

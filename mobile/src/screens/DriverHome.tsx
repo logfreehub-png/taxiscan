@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { View, Text, StyleSheet, Pressable, ScrollView, ActivityIndicator } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import * as Location from "expo-location";
@@ -16,6 +16,7 @@ import type { EstimateResponse, Region, Tier, DemandResponse, DemandRegion } fro
 import { useIsPremium, isFreeVisibleIndex } from "@/lib/subscription";
 import { PaywallSheet } from "@/components/PaywallSheet";
 import { useI18n } from "@/i18n";
+import { FadeIn, PulseOnChange, RateRowsSkeleton } from "@/components/ui/motion";
 
 const DEFAULT = { lat: 41.311, lng: 69.279 };
 
@@ -59,7 +60,11 @@ export function DriverHome() {
   const [demand, setDemand] = useState<DemandResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [tier, setTier] = useState<Tier>("econom");
-  const [secondsLeft, setSecondsLeft] = useState(15);
+  // Avtomatik yangilanishgacha qolgan soniya — ekranda ko'rsatilmaydi (ref: qayta chizmaydi)
+  const secondsLeftRef = useRef(15);
+  const setSecondsLeft = (v: number) => {
+    secondsLeftRef.current = v;
+  };
 
   const loadRegions = () => {
     apiGet<{ results: Region[] }>("/taxi/regions/")
@@ -98,13 +103,11 @@ export function DriverHome() {
   // Har 15 soniyada haydovchi uchun narxlarni yangilab turish
   useEffect(() => {
     const timer = setInterval(() => {
-      setSecondsLeft((prev) => {
-        if (prev <= 1) {
-          refresh();
-          return 15;
-        }
-        return prev - 1;
-      });
+      secondsLeftRef.current -= 1;
+      if (secondsLeftRef.current <= 0) {
+        secondsLeftRef.current = 15;
+        refresh();
+      }
     }, 1000);
     return () => clearInterval(timer);
   }, [selected, myLoc]);
@@ -238,27 +241,21 @@ export function DriverHome() {
             <Text style={styles.badgeText} numberOfLines={1}>
               {activeTarifLabel}
             </Text>
-            <View style={styles.timerBadge}>
-              {loading ? (
-                <ActivityIndicator size={10} color="#FFCC00" />
-              ) : (
-                <Ionicons name="time-outline" size={11} color="#FFCC00" />
-              )}
-              <Text style={styles.timerBadgeText}>{secondsLeft}s</Text>
-            </View>
             <View style={styles.badgeLine} />
           </Pressable>
 
           <View style={[styles.topRightCardBody, { backgroundColor: cardBg }]}>
-            {loading ? (
-              <ActivityIndicator color="#FFCC00" size="small" style={{ paddingVertical: 14 }} />
+            {/* Skeleton faqat birinchi yuklanishda; keyingi yangilanishlarda qatorlar
+                joyida qoladi va faqat o'zgargan narx "tepadi" (miltillamaydi) */}
+            {loading && sorted.length === 0 ? (
+              <RateRowsSkeleton rows={5} logoSize={24} />
             ) : sorted.length > 0 ? (
               sorted.map((r, idx) => {
                 // Bepul haydovchi faqat 3- va 4-taksini ko'radi, qolgani qulflangan
                 const locked = !isPremium && !isFreeVisibleIndex(idx);
                 return (
+                  <FadeIn key={r.service.id} delay={idx * 60} from="right" distance={14}>
                   <Pressable
-                    key={r.service.id}
                     onPress={() => (locked ? setPaywall(true) : openService(r))}
                     style={({ pressed }) => [styles.rateRow, pressed && { opacity: 0.55 }]}
                     hitSlop={4}
@@ -271,8 +268,9 @@ export function DriverHome() {
                     </View>
                     {locked ? (
                       <View style={styles.lockedPriceWrap}>
+                        {/* Haqiqiy narx umuman chizilmaydi (avval xira holda ko'rinib turardi) */}
                         <Text style={[styles.ratePrice, { opacity: 0.15 }]} numberOfLines={1}>
-                          {formatNum(r.price_uzs, 0)}
+                          ••• •••
                         </Text>
                         <View style={styles.lockedOverlay}>
                           <Ionicons name="lock-closed" size={11} color="#FFCC00" />
@@ -281,11 +279,14 @@ export function DriverHome() {
                       </View>
                     ) : (
                       <View style={styles.rateRightGroup}>
-                        <Text style={styles.ratePrice}>{formatNum(r.price_uzs, 0)}</Text>
+                        <PulseOnChange value={r.price_uzs}>
+                          <Text style={styles.ratePrice}>{formatNum(r.price_uzs, 0)}</Text>
+                        </PulseOnChange>
                         <Ionicons name="open-outline" size={12} color="#FFCC00" />
                       </View>
                     )}
                   </Pressable>
+                  </FadeIn>
                 );
               })
             ) : (
@@ -465,21 +466,6 @@ const styles = StyleSheet.create({
   },
   badgeLine: { width: 10, height: 1, backgroundColor: "#FFCC00" },
   badgeText: { fontSize: 12, fontWeight: "900", color: "#FFCC00", letterSpacing: 0.3 },
-  timerBadge: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-    borderRadius: 8,
-    backgroundColor: "rgba(255,204,0,0.12)",
-  },
-  timerBadgeText: {
-    fontSize: 10,
-    fontWeight: "900",
-    color: "#FFCC00",
-    fontVariant: ["tabular-nums"],
-  },
   topRightCardBody: {
     borderRadius: 18,
     paddingHorizontal: 12,

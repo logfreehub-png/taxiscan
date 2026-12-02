@@ -11,6 +11,7 @@ import base64
 import time
 
 from django.conf import settings
+from django.db import transaction as db_transaction
 from django.utils import timezone
 from datetime import timedelta
 from rest_framework.permissions import AllowAny
@@ -83,10 +84,16 @@ class PaymeWebhookView(APIView):
         if handler is None:
             return self._error(rpc_id, ERR_METHOD_NOT_FOUND, f"Metod topilmadi: {method}")
 
-        try:
-            result = handler(params)
-        except PaymeError as e:
-            return self._error(rpc_id, e.code, e.message, e.data)
+        # Har bir metod bitta DB tranzaksiyasida. PaymeError ichkarida ushlanadi —
+        # xato oldidan yozilgan holat (masalan, muddati o'tgani uchun bekor qilish) saqlanib qoladi.
+        error = None
+        with db_transaction.atomic():
+            try:
+                result = handler(params)
+            except PaymeError as e:
+                error = e
+        if error is not None:
+            return self._error(rpc_id, error.code, error.message, error.data)
 
         return Response({"jsonrpc": "2.0", "id": rpc_id, "result": result})
 
@@ -115,7 +122,7 @@ class PaymeWebhookView(APIView):
         account = params.get("account") or {}
         order_id = account.get("order_id")
         try:
-            txn = Transaction.objects.get(id=int(order_id))
+            txn = Transaction.objects.select_for_update().get(id=int(order_id))
         except (Transaction.DoesNotExist, TypeError, ValueError):
             raise PaymeError(ERR_ORDER_NOT_FOUND, "Buyurtma topilmadi", "order_id")
         if params.get("amount") != txn.amount_uzs * 100:
@@ -124,7 +131,7 @@ class PaymeWebhookView(APIView):
 
     def _get_by_payme_id(self, params) -> Transaction:
         try:
-            return Transaction.objects.get(payme_id=params.get("id"))
+            return Transaction.objects.select_for_update().get(payme_id=params.get("id"))
         except Transaction.DoesNotExist:
             raise PaymeError(ERR_TXN_NOT_FOUND, "Tranzaksiya topilmadi")
 
@@ -174,7 +181,7 @@ class PaymeWebhookView(APIView):
         payme_id = params.get("id")
 
         # Idempotentlik: shu payme_id bilan tranzaksiya bo'lsa — holatini qaytaramiz
-        existing = Transaction.objects.filter(payme_id=payme_id).first()
+        existing = Transaction.objects.select_for_update().filter(payme_id=payme_id).first()
         if existing:
             if existing.payme_state != PaymeState.CREATED:
                 raise PaymeError(ERR_CANNOT_PERFORM, "Tranzaksiya yaroqsiz holatda")
@@ -216,10 +223,20 @@ class PaymeWebhookView(APIView):
             txn.save()
             raise PaymeError(ERR_CANNOT_PERFORM, "Tranzaksiya muddati o'tgan")
 
-        txn.payme_state = PaymeState.PERFORMED
-        txn.payme_perform_time = now_ms()
-        txn.status = TransactionStatus.SUCCESS
-        txn.save()
+        # Shartli yangilash: Payme so'rovni parallel qayta yuborsa ham faqat BITTA
+        # so'rov CREATED -> PERFORMED o'tkazadi va obunani uzaytiradi
+        # (select_for_update SQLite'da ishlamaydi, bu esa har qanday bazada atomar).
+        perform_time = now_ms()
+        won = Transaction.objects.filter(pk=txn.pk, payme_state=PaymeState.CREATED).update(
+            payme_state=PaymeState.PERFORMED,
+            payme_perform_time=perform_time,
+            status=TransactionStatus.SUCCESS,
+        )
+        txn.refresh_from_db()
+        if not won:
+            if txn.payme_state == PaymeState.PERFORMED:
+                return self._txn_result(txn)  # parallel so'rov allaqachon bajardi
+            raise PaymeError(ERR_CANNOT_PERFORM, "Tranzaksiya yaroqsiz holatda")
 
         # Obunani uzaytirish
         sub = txn.subscription
@@ -246,7 +263,15 @@ class PaymeWebhookView(APIView):
             txn.payme_state = PaymeState.CANCELLED
             txn.status = TransactionStatus.FAILED
         elif txn.payme_state == PaymeState.PERFORMED:
-            # To'lov qaytarildi — berilgan kunlarni obunadan olib tashlaymiz
+            # To'lov qaytarildi — berilgan kunlarni obunadan olib tashlaymiz.
+            # Shartli yangilash: parallel bekor qilish kunlarni ikki marta ayirmasin.
+            won = Transaction.objects.filter(pk=txn.pk, payme_state=PaymeState.PERFORMED).update(
+                payme_state=PaymeState.CANCELLED_AFTER_PERFORM,
+                status=TransactionStatus.REFUNDED,
+            )
+            if not won:
+                txn.refresh_from_db()
+                return self._txn_result(txn)
             txn.payme_state = PaymeState.CANCELLED_AFTER_PERFORM
             txn.status = TransactionStatus.REFUNDED
             sub = txn.subscription

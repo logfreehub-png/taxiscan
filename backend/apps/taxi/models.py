@@ -276,6 +276,20 @@ class SiteSetting(models.Model):
         "Standart rejim", max_length=5, choices=THEME_CHOICES, default="auto",
         help_text="Foydalanuvchi o'zi tanlamaguncha ko'rinadigan kun/tun rejimi.",
     )
+    # Majburiy yangilash: ilova versiyasi shundan past bo'lsa — yopib bo'lmaydigan
+    # "Yangilash" oynasi chiqadi (Play Market'ga olib boradi). Bo'sh — tekshirilmaydi.
+    android_min_version = models.CharField(
+        "Android: minimal versiya (majburiy yangilash)", max_length=20, blank=True, default="",
+        help_text="Masalan 2.1.0. Yangi versiya Play Market'da chiqqandan KEYIN yozing — "
+                  "undan eski ilovalar yangilanmaguncha ishlamaydi. Bo'sh qoldirilsa tekshirilmaydi.",
+    )
+    ios_min_version = models.CharField(
+        "iOS: minimal versiya (majburiy yangilash)", max_length=20, blank=True, default="",
+    )
+    update_message = models.CharField(
+        "Yangilash oynasi matni", max_length=300, blank=True, default="",
+        help_text="Bo'sh bo'lsa standart matn ko'rsatiladi.",
+    )
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:

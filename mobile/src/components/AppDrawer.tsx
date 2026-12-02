@@ -4,7 +4,6 @@ import {
   Text,
   StyleSheet,
   Pressable,
-  Modal,
   Image,
   Dimensions,
 } from "react-native";
@@ -15,6 +14,7 @@ import { useTheme } from "@/theme";
 import { useAuth } from "@/store/auth";
 import { useIsPremium } from "@/lib/subscription";
 import { useProfilePrompt } from "@/components/ProfileCompletePrompt";
+import { AnimatedModal } from "@/components/ui/motion";
 
 const LOGO = require("@/assets/logo.png");
 const { width: SCREEN_WIDTH } = Dimensions.get("window");
@@ -61,12 +61,14 @@ export function AppDrawer({
   };
 
   return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
-      <Pressable style={styles.overlay} onPress={onClose}>
-        <Pressable
-          style={[styles.sheet, { backgroundColor: drawerBg, paddingTop: insets.top + 4 }]}
-          onPress={() => {}}
-        >
+    <AnimatedModal
+      visible={visible}
+      variant="drawer"
+      backdropColor="rgba(0,0,0,0.7)"
+      onRequestClose={onClose}
+      onBackdropPress={onClose}
+    >
+        <View style={[styles.sheet, { backgroundColor: drawerBg, paddingTop: insets.top + 4 }]}>
           {/* ENG TEPADA — TaxiScan LOGOTIPI VA NOMI */}
           <View style={styles.brandRow}>
             <Image source={LOGO} style={styles.brandLogo} resizeMode="contain" />
@@ -186,14 +188,12 @@ export function AppDrawer({
           </View>
 
           <Text style={[styles.footer, { color: textMuted }]}>TaxiScan {t("nav.version")} · Toshkent</Text>
-        </Pressable>
-      </Pressable>
-    </Modal>
+        </View>
+    </AnimatedModal>
   );
 }
 
 const styles = StyleSheet.create({
-  overlay: { flex: 1, backgroundColor: "rgba(0,0,0,0.7)" },
   sheet: {
     width: SCREEN_WIDTH * 0.84,
     height: "100%",

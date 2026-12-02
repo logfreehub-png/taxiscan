@@ -24,7 +24,7 @@ import { addRecentAddress } from "@/lib/recentAddresses";
 import { AppDrawer } from "@/components/AppDrawer";
 import { MapNotifButton } from "@/components/MapNotifButton";
 import { ServiceLogo } from "@/components/ui/ServiceLogo";
-import { apiPost } from "@/lib/api/client";
+import { apiPost, isAbortError } from "@/lib/api/client";
 import { reverseGeocode } from "@/lib/api/geocoding";
 import { formatNum } from "@/lib/format";
 import { openTaxiApp } from "@/lib/openTaxiApp";
@@ -34,6 +34,8 @@ import { PaywallSheet } from "@/components/PaywallSheet";
 import { useI18n } from "@/i18n";
 import { useGeoIntentStore } from "@/lib/geoIntent";
 import { useCoverageZones, snapToServiceArea } from "@/lib/coverageZones";
+import { FadeIn, PulseOnChange, RateRowsSkeleton } from "@/components/ui/motion";
+import { BrandSplashOverlay } from "@/components/BrandSplash";
 
 // Yo'lovchi kartasidagi qisqa kod -> backend brend kodi (deeplink to'g'ri ilovaga borsin)
 const BRAND_CODE: Record<string, string> = {
@@ -46,6 +48,9 @@ const BRAND_CODE: Record<string, string> = {
 
 const { width: SCREEN_WIDTH } = Dimensions.get("window");
 
+/** /taxi/estimate/ — server Yandex/WB telefon o'lchovini ~55 s gacha kutadi, zaxira bilan. */
+const ESTIMATE_TIMEOUT_MS = 90_000;
+
 interface QuickRateItem {
   code: string;
   name: string;
@@ -53,17 +58,14 @@ interface QuickRateItem {
   iconBg: string;
   badgeText?: string;
   ionIcon?: keyof typeof Ionicons.glyphMap;
+  /** Real narx hali kelmagan (telefon o'lchayapti) — narx o'rnida loading */
+  pending?: boolean;
 }
 
-/**
- * Backend bu brendni hudud sababli "ishlamaydi" deganmi (hududdan tashqari, shaharlararo,
- * tarif yo'q). Jonli narx kelmagan holatlar (area bo'sh) bu yerga kirmaydi.
- */
-function isBrandOff(res: EstimateResponse, pattern: string): boolean {
-  return (res.unavailable_services || []).some(
-    (u) => !!u.area && u.brand.toLowerCase().includes(pattern)
-  );
-}
+/** Real narxi telefondan olinadigan brendlar: kartadagi kod -> backend provider nomi */
+const LIVE_PROVIDER: Record<string, string> = { yandex: "yandex", wb: "wb", uklon: "uklon" };
+/** Real narx kutilayotganda serverni qayta so'rash oralig'i */
+const PENDING_POLL_MS = 3000;
 
 /** Narxi aniqlanmagan (null) brendlarni kartadan olib tashlaydi */
 function withPrices(items: (Omit<QuickRateItem, "price"> & { price: number | null })[]): QuickRateItem[] {
@@ -92,6 +94,8 @@ export function PassengerHome() {
 
   // Paywall (obuna taklifi) holati
   const [paywall, setPaywall] = useState(false);
+  // Oxirgi hisoblangan yo'nalish (bepul kunlik limit faqat yangi yo'nalishni sanaydi)
+  const searchedRouteKey = useRef<string | null>(null);
   const [paywallInfo, setPaywallInfo] = useState<{ title?: string; message?: string }>({});
   const openPaywall = (title?: string, message?: string) => {
     setPaywallInfo({ title, message });
@@ -125,17 +129,36 @@ export function PassengerHome() {
   const [error, setError] = useState<string | null>(null);
 
   // 15 soniyalik avtomatik narx yangilanishi va orqaga hisoblash taymeri
-  const [secondsLeft, setSecondsLeft] = useState(15);
+  // Avtomatik yangilanishgacha qolgan soniya — ekranda ko'rsatilmaydi, shuning uchun
+  // state emas ref: har soniyada butun ekranni qayta chizdirmaydi
+  const secondsLeftRef = useRef(15);
+  const setSecondsLeft = (v: number) => {
+    secondsLeftRef.current = v;
+  };
   const [refreshingRates, setRefreshingRates] = useState(false);
 
-  // Boshlang'ich narxlar — DOIMO ARZONDAN QIMMATGA TARTIBLANGAN (ASCENDING)
-  const [quickRates, setQuickRates] = useState<QuickRateItem[]>([
-    { code: "yandex", name: "Yandex", price: 10000, iconBg: "#FFCC00", ionIcon: "car" },
-    { code: "fasten", name: "Fasten", price: 12000, iconBg: "#E53935", badgeText: "F" },
-    { code: "uklon", name: "Uklon", price: 13000, iconBg: "#1A1F26", ionIcon: "navigate" },
-    { code: "wb", name: "WB", price: 14000, iconBg: "#E6007E", badgeText: "WB" },
-    { code: "mytaxi", name: "MyTaxi", price: 15000, iconBg: "#10B981", badgeText: "MT" },
-  ]);
+  // Boshlang'ich narxlar — DOIMO ARZONDAN QIMMATGA TARTIBLANGAN (ASCENDING).
+  // ESKI: serverdan kelguncha (yoki kelmasa) o'ylab topilgan 10 000–15 000 so'm ko'rsatilardi.
+  // Endi faqat serverdan kelgan real narx; kelguncha skeleton turadi.
+  const [quickRates, setQuickRates] = useState<QuickRateItem[]>([]);
+  const [ratesLoaded, setRatesLoaded] = useState(false);
+
+  // Narx so'rovlari tartibi: eng oxirgi so'rov javobigina ekranga yoziladi,
+  // eskisi bekor qilinadi (kech kelgan eski javob yangisining ustiga yozilmasin)
+  const estimateSeq = useRef(0);
+  const estimateCtrl = useRef<AbortController | null>(null);
+  const estimateInFlight = useRef(false);
+  const beginEstimate = () => {
+    estimateCtrl.current?.abort();
+    const ctrl = new AbortController();
+    estimateCtrl.current = ctrl;
+    estimateInFlight.current = true;
+    return { seq: ++estimateSeq.current, signal: ctrl.signal };
+  };
+  const isLatestEstimate = (seq: number) => seq === estimateSeq.current;
+  const endEstimate = (seq: number) => {
+    if (isLatestEstimate(seq)) estimateInFlight.current = false;
+  };
 
   // Modallar
   const [menuOpen, setMenuOpen] = useState(false);
@@ -208,25 +231,30 @@ export function PassengerHome() {
       sample_distance_km: 5,
     }).catch(() => null);
 
-    if (r && r.results && r.results.length > 0) {
-      const getPrice = (pattern: string, fallback: number): number | null => {
-        const item = r.results.find((x) => x.service.code.toLowerCase().includes(pattern));
-        if (item?.price_uzs) return item.price_uzs;
-        // Bu joyda ishlamaydigan brend (masalan WB qizil zonada) — o'ylab topilgan narx ko'rsatilmaydi
-        return isBrandOff(r, pattern) ? null : fallback;
-      };
-
-      const rawItems = withPrices([
-        { code: "yandex", name: "Yandex", price: getPrice("yandex", 10000), iconBg: "#FFCC00", ionIcon: "car" },
-        { code: "uklon", name: "Uklon", price: getPrice("uklon", 13000), iconBg: "#1A1F26", ionIcon: "navigate" },
-        { code: "wb", name: "WB", price: getPrice("wb", 14000), iconBg: "#E6007E", badgeText: "WB" },
-        { code: "fasten", name: "Fasten", price: getPrice("fast", 12000), iconBg: "#E53935", badgeText: "F" },
-        { code: "mytaxi", name: "MyTaxi", price: getPrice("mytaxi", 15000), iconBg: "#10B981", badgeText: "MT" },
-      ]);
-
-      rawItems.sort((a, b) => a.price - b.price);
-      setQuickRates(rawItems);
+    // Tarmoq xatosi — oldingi real narxlar o'zgarmay qoladi
+    if (!r) {
+      setRatesLoaded(true);
+      return;
     }
+
+    // Faqat serverdan kelgan real narx. Narxi kelmagan brend kartaga chiqmaydi
+    // (ESKI: 10 000–15 000 so'mlik o'ylab topilgan narx qo'yilardi)
+    const getPrice = (pattern: string): number | null => {
+      const item = (r.results || []).find((x) => x.service.code.toLowerCase().includes(pattern));
+      return item?.price_uzs ? item.price_uzs : null;
+    };
+
+    const rawItems = withPrices([
+      { code: "yandex", name: "Yandex", price: getPrice("yandex"), iconBg: "#FFCC00", ionIcon: "car" },
+      { code: "uklon", name: "Uklon", price: getPrice("uklon"), iconBg: "#1A1F26", ionIcon: "navigate" },
+      { code: "wb", name: "WB", price: getPrice("wb"), iconBg: "#E6007E", badgeText: "WB" },
+      { code: "fasten", name: "Fasten", price: getPrice("fast"), iconBg: "#E53935", badgeText: "F" },
+      { code: "mytaxi", name: "MyTaxi", price: getPrice("mytaxi"), iconBg: "#10B981", badgeText: "MT" },
+    ]);
+
+    rawItems.sort((a, b) => a.price - b.price);
+    setQuickRates(rawItems);
+    setRatesLoaded(true);
   };
 
   // Xarita markazi o'zgarganda A nuqta manzilini yangilash (Yandex kabi — darhol, tasdiqsiz)
@@ -302,28 +330,55 @@ export function PassengerHome() {
       address: d.label,
     }));
 
+    // Bepul foydalanuvchi: kuniga FREE_DAILY_SEARCHES ta YANGI yo'nalish.
+    // Shu yo'nalishni qayta hisoblash (tarif almashtirish, yangilash) hisoblanmaydi.
+    const routeKey = [currentStart, ...validDest]
+      .map((p) => `${p.lat.toFixed(4)},${p.lng.toFixed(4)}`)
+      .join("|");
+    const isNewSearch = routeKey !== searchedRouteKey.current;
+    if (isNewSearch && !(await canSearchToday())) {
+      openPaywall(t("passenger.searchLimit"), t("paywall.message"));
+      return;
+    }
+
+    // Yangi hisoblash oldingi (hisoblash yoki 15 s yangilanish) so'rovni bekor qiladi
+    const { seq, signal } = beginEstimate();
     setLoading(true);
     setError(null);
     try {
-      const res = await apiPost<EstimateResponse>("/taxi/estimate/", {
-        start_lat: currentStart.lat,
-        start_lng: currentStart.lng,
-        end_lat: finalEnd.lat,
-        end_lng: finalEnd.lng,
-        start_address: currentStart.label,
-        end_address: finalEnd.label,
-        stops: stops.length > 0 ? stops : undefined,
-      });
+      const res = await apiPost<EstimateResponse>(
+        "/taxi/estimate/",
+        {
+          start_lat: currentStart.lat,
+          start_lng: currentStart.lng,
+          end_lat: finalEnd.lat,
+          end_lng: finalEnd.lng,
+          start_address: currentStart.label,
+          end_address: finalEnd.label,
+          stops: stops.length > 0 ? stops : undefined,
+          // Real narxlar kutilmaydi — server darhol javob beradi, kelmaganlari pending_live da
+          progressive: true,
+        },
+        // Eski (progressive bilmaydigan) server Yandex/WB o'lchovini ~55 s gacha kutadi
+        { timeoutMs: ESTIMATE_TIMEOUT_MS, signal }
+      );
+      if (!isLatestEstimate(seq)) return; // shu orada yangi so'rov boshlangan
       setData(res);
       setCalculated(true);
       setSelectedRouteIndex(0);
       setSecondsLeft(15);
       updateCardRatesFromData(res, targetTier, 0);
-      if (!calculated) markSearchUsed();
+      schedulePendingPoll(res);
+      if (isNewSearch) {
+        searchedRouteKey.current = routeKey;
+        markSearchUsed();
+      }
     } catch (err: any) {
-      setError(err?.data?.detail || "Narxni hisoblab bo'lmadi");
+      if (isAbortError(err) || !isLatestEstimate(seq)) return;
+      setError(err?.data?.detail || t("passenger.priceError"));
     } finally {
-      setLoading(false);
+      endEstimate(seq);
+      if (isLatestEstimate(seq)) setLoading(false);
     }
   };
 
@@ -384,99 +439,70 @@ export function PassengerHome() {
   ) => {
     if (!res) return;
 
-    const currentRoute = (res.routes && res.routes[routeIndex]) || res.route;
-    const distKm = currentRoute?.distance_km || 5.0;
-    const durMin = currentRoute?.duration_min || (distKm * 2.5);
+    // Tanlangan yo'l narxlari (muqobil yo'llarda narx farq qilishi mumkin)
+    const routePrices = res.routes?.[routeIndex]?.prices;
 
-    // Tariflar uchun narx ko'paytiruvchisi (Tier Multiplier)
-    const tierMultipliers: Record<Tier, number> = {
-      econom: 1.0,      // Start
-      comfort: 1.38,     // Comfort
-      comfort_plus: 1.80,// Comfort+
-      business: 2.45,    // Biznes
-      delivery: 0.9,     // Dostavka
-    };
-    const mult = tierMultipliers[targetTier] || 1.0;
+    const matches = (code: string, name: string, brand: string | undefined, brandCode: string) =>
+      code.toLowerCase().includes(brandCode) ||
+      name.toLowerCase().includes(brandCode) ||
+      (brand || "").toLowerCase().includes(brandCode);
 
-    const getServicePrice = (brandCode: string, baseKmRate: number, baseMinimum: number): number | null => {
-      // 1. Backend results dan tanlangan tier ga mos keladigan aniq brend narxini qidirish
-      if (res.results && res.results.length > 0) {
-        const exact = res.results.find(
-          (x) =>
-            x.service.tier === targetTier &&
-            (x.service.code.toLowerCase().includes(brandCode) ||
-              x.service.name.toLowerCase().includes(brandCode) ||
-              (x.service.brand || "").toLowerCase().includes(brandCode))
-        );
-        if (exact && exact.price_uzs > 0) {
-          return exact.price_uzs;
-        }
-
-        // Brend bu yo'nalishda/tarifda ishlamaydi (WB shaharlararo, Buxoroda Comfort+ yo'q
-        // va h.k.) — boshqa tarif yoki formuladan narx yasamaymiz, kartadan olib tashlanadi
-        if (isBrandOff(res, brandCode)) {
-          return null;
-        }
-
-        // 2. Base brend narxi bo'lsa tarif ko'paytiruvchisi orqali hisoblash
-        const baseEst = res.results.find(
-          (x) =>
-            x.service.code.toLowerCase().includes(brandCode) ||
-            x.service.name.toLowerCase().includes(brandCode) ||
-            (x.service.brand || "").toLowerCase().includes(brandCode)
-        );
-        if (baseEst && baseEst.price_uzs > 0) {
-          return Math.round((baseEst.price_uzs * mult) / 100) * 100;
-        }
-      }
-
-      // 3. Masofa va Vaqt (A->B->C...) bo'yicha dinamik narx formulasi
-      const calcPrice = (baseMinimum + distKm * baseKmRate + durMin * 280) * mult;
-      return Math.round(calcPrice / 100) * 100;
+    // Faqat serverdan kelgan, shu tarifga mos REAL narx. Topilmasa — brend kartaga chiqmaydi.
+    // ESKI: boshqa tarif narxi × "ko'paytiruvchi" (1.38, 1.80...) yoki masofa formulasi
+    // bilan narx o'ylab topilardi — foydalanuvchi soxta narxni haqiqiy deb ko'rardi.
+    const getServicePrice = (brandCode: string): number | null => {
+      const fromRoute = routePrices?.find(
+        (p) => p.tier === targetTier && matches(p.service_code, p.name, p.brand, brandCode)
+      );
+      if (fromRoute && fromRoute.price_uzs > 0) return fromRoute.price_uzs;
+      const exact = (res.results || []).find(
+        (x) =>
+          x.service.tier === targetTier &&
+          matches(x.service.code, x.service.name, x.service.brand, brandCode)
+      );
+      return exact && exact.price_uzs > 0 ? exact.price_uzs : null;
     };
 
-    const rawItems = withPrices([
-      {
-        code: "yandex",
-        name: "Yandex",
-        price: getServicePrice("yandex", 2200, 7000),
-        iconBg: "#FFCC00",
-        ionIcon: "car",
-      },
-      {
-        code: "fasten",
-        name: "Fasten",
-        price: getServicePrice("fasten", 2100, 6000),
-        iconBg: "#E53935",
-        badgeText: "F",
-      },
-      {
-        code: "uklon",
-        name: "Uklon",
-        price: getServicePrice("uklon", 2300, 8000),
-        iconBg: "#1A1F26",
-        ionIcon: "navigate",
-      },
-      {
-        code: "wb",
-        name: "WB",
-        price: getServicePrice("wb", 2400, 8500),
-        iconBg: "#E6007E",
-        badgeText: "WB",
-      },
-      {
-        code: "mytaxi",
-        name: "MyTaxi",
-        price: getServicePrice("mytaxi", 2500, 9000),
-        iconBg: "#10B981",
-        badgeText: "MT",
-      },
-    ]);
+    const all: (Omit<QuickRateItem, "price"> & { price: number | null })[] = [
+      { code: "yandex", name: "Yandex", price: getServicePrice("yandex"), iconBg: "#FFCC00", ionIcon: "car" },
+      { code: "fasten", name: "Fasten", price: getServicePrice("fasten"), iconBg: "#E53935", badgeText: "F" },
+      { code: "uklon", name: "Uklon", price: getServicePrice("uklon"), iconBg: "#1A1F26", ionIcon: "navigate" },
+      { code: "wb", name: "WB", price: getServicePrice("wb"), iconBg: "#E6007E", badgeText: "WB" },
+      { code: "mytaxi", name: "MyTaxi", price: getServicePrice("mytaxi"), iconBg: "#10B981", badgeText: "MT" },
+    ];
+    const rawItems = withPrices(all);
 
     // HAR DOIM ENG ARZONIDAN ENG QIMMATIGACHA TARTIBLASH (ASCENDING ORDER)
     rawItems.sort((a, b) => a.price - b.price);
-    setQuickRates(rawItems);
+
+    // Yandex / WB / Uklon real narxi hali kelmagan — narx o'rnida loading, ro'yxat oxirida.
+    // Server ularni o'lchab bo'lgach (keyingi so'rovda) narx shu qatorda paydo bo'ladi.
+    const pendingLive = new Set(res.pending_live || []);
+    const pendingItems: QuickRateItem[] = all
+      .filter((i) => i.price === null && pendingLive.has(LIVE_PROVIDER[i.code]))
+      .map((i) => ({ ...i, price: 0, pending: true }));
+
+    setQuickRates([...rawItems, ...pendingItems]);
   };
+
+  // Real narx kutilayotgan bo'lsa — serverni qisqa oraliqda qayta so'raymiz
+  const pendingPollTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const schedulePendingPoll = (res: EstimateResponse | null) => {
+    if (pendingPollTimer.current) clearTimeout(pendingPollTimer.current);
+    pendingPollTimer.current = null;
+    if (res?.pending_live && res.pending_live.length > 0) {
+      pendingPollTimer.current = setTimeout(() => {
+        pendingPollTimer.current = null;
+        refreshLivePrices();
+      }, PENDING_POLL_MS);
+    }
+  };
+  useEffect(
+    () => () => {
+      if (pendingPollTimer.current) clearTimeout(pendingPollTimer.current);
+    },
+    []
+  );
 
   // 15 soniyalik avtomatik yangilanish taymeri uchun eng so'nggi state qiymatlari
   const stateRef = useRef({
@@ -501,13 +527,16 @@ export function PassengerHome() {
   const refreshLivePrices = async () => {
     const {
       calculated: isCalc,
-      tier: curTier,
       destinations: curDests,
       start: curStart,
-      selectedRouteIndex: curRouteIdx,
     } = stateRef.current;
 
+    // Oldingi narx so'rovi hali tugamagan bo'lsa — yangisini yubormaymiz
+    // (ESKI: server 55 s kutganda har 15 s da yangi so'rov qo'shilib, to'planib qolardi)
+    if (estimateInFlight.current) return;
+
     setRefreshingRates(true);
+    let seq = -1;
 
     try {
       // 1. Agar marshrut hisoblangan bo'lsa (A -> B): serverdan yangi real hisob-kitobni olish
@@ -521,17 +550,28 @@ export function PassengerHome() {
             address: d.label,
           }));
 
-          const res = await apiPost<EstimateResponse>("/taxi/estimate/", {
-            start_lat: curStart.lat,
-            start_lng: curStart.lng,
-            end_lat: finalEnd.lat,
-            end_lng: finalEnd.lng,
-            start_address: curStart.label,
-            end_address: finalEnd.label,
-            stops: stops.length > 0 ? stops : undefined,
-          });
+          const est = beginEstimate();
+          seq = est.seq;
+          const res = await apiPost<EstimateResponse>(
+            "/taxi/estimate/",
+            {
+              start_lat: curStart.lat,
+              start_lng: curStart.lng,
+              end_lat: finalEnd.lat,
+              end_lng: finalEnd.lng,
+              start_address: curStart.label,
+              end_address: finalEnd.label,
+              stops: stops.length > 0 ? stops : undefined,
+              progressive: true,
+            },
+            { timeoutMs: ESTIMATE_TIMEOUT_MS, signal: est.signal }
+          );
+          // Shu orada foydalanuvchi yangi yo'nalish hisoblatgan bo'lsa — eski javob tashlanadi
+          if (!isLatestEstimate(seq)) return;
           setData(res);
-          updateCardRatesFromData(res, curTier, curRouteIdx);
+          // Tarif/yo'l javob kutilayotganda almashtirilgan bo'lishi mumkin — eng so'nggisini olamiz
+          updateCardRatesFromData(res, stateRef.current.tier, stateRef.current.selectedRouteIndex);
+          schedulePendingPoll(res);
           return;
         }
       }
@@ -543,6 +583,7 @@ export function PassengerHome() {
     } catch {
       // Server xatosi bo'lsa mavjud real narxlar o'zgarmasdan saqlanadi
     } finally {
+      if (seq >= 0) endEstimate(seq);
       setRefreshingRates(false);
     }
   };
@@ -550,13 +591,11 @@ export function PassengerHome() {
   // Har 1 soniyada orqaga hisoblab borish va har 15 soniyada yangilanish
   useEffect(() => {
     const timer = setInterval(() => {
-      setSecondsLeft((prev) => {
-        if (prev <= 1) {
-          refreshLivePrices();
-          return 15;
-        }
-        return prev - 1;
-      });
+      secondsLeftRef.current -= 1;
+      if (secondsLeftRef.current <= 0) {
+        secondsLeftRef.current = 15;
+        refreshLivePrices();
+      }
     }, 1000);
 
     return () => clearInterval(timer);
@@ -745,7 +784,8 @@ export function PassengerHome() {
 
         {/* O'ng burchakdagi Taksi Narxlari Kartasi */}
         <View style={styles.topRightCardWrap}>
-          {/* Card Tepasidagi Nishon (Boshlang'ich tariflar / Tanlangan tarif + 15s Taymer) */}
+          {/* Card Tepasidagi Nishon (Boshlang'ich tariflar / Tanlangan tarif). Narxlar har 15 s
+              da o'zi yangilanadi — soniya hisoblagichi ko'rsatilmaydi; bosilsa darhol yangilanadi */}
           <Pressable
             onPress={() => {
               setSecondsLeft(15);
@@ -758,27 +798,29 @@ export function PassengerHome() {
             <Text style={styles.joydaBadgeText}>
               {calculated ? activeTarifLabel : t("passenger.initialRates")}
             </Text>
-            <View style={styles.timerBadge}>
-              {refreshingRates ? (
-                <ActivityIndicator size={10} color="#FFCC00" />
-              ) : (
-                <Ionicons name="time-outline" size={11} color="#FFCC00" />
-              )}
-              <Text style={styles.timerBadgeText}>{secondsLeft}s</Text>
-            </View>
             <View style={styles.badgeLine} />
           </Pressable>
 
           {/* 5 Ta Taksi Xizmati Narxi (KUN/TUN THEME NATIVE ADAPTIVE) */}
           <View style={[styles.topRightCardBody, { backgroundColor: cardBg }]}>
-            {loading ? (
-              <ActivityIndicator color="#FFCC00" size="small" style={{ paddingVertical: 14 }} />
+            {/* Narx olishdagi xato (ESKI: setError bo'lardi, lekin hech qayerda ko'rinmasdi) */}
+            {error && !loading ? (
+              <Pressable onPress={() => calculateRoutePrices(tier)} style={styles.rateErrorRow} hitSlop={6}>
+                <Ionicons name="alert-circle" size={14} color="#EF4444" />
+                <Text style={styles.rateErrorTxt} numberOfLines={2}>{error}</Text>
+                <Ionicons name="refresh" size={13} color="#FFCC00" />
+              </Pressable>
+            ) : null}
+            {loading || !ratesLoaded ? (
+              <RateRowsSkeleton rows={quickRates.length || 5} logoSize={26} />
+            ) : quickRates.length === 0 ? (
+              <Text style={[styles.rateEmptyTxt, { color: textPrimary }]}>{t("passenger.noPrices")}</Text>
             ) : (
               quickRates.map((item, idx) => {
-                const locked = !isPremium && !isFreeVisibleIndex(idx);
+                const locked = !item.pending && !isPremium && !isFreeVisibleIndex(idx);
                 return (
+                  <FadeIn key={item.code} delay={idx * 60} from="right" distance={14}>
                   <Pressable
-                    key={idx}
                     style={({ pressed }) => [styles.rateRow, pressed && { opacity: 0.55 }]}
                     onPress={() =>
                       locked
@@ -800,10 +842,16 @@ export function PassengerHome() {
                       />
                       <Text style={[styles.serviceNameTxt, { color: textPrimary }]}>{item.name}</Text>
                     </View>
-                    {locked ? (
+                    {item.pending ? (
+                      // Real narx telefondan kelguncha — loading
+                      <View style={styles.rateRightGroup}>
+                        <ActivityIndicator size="small" color="#FFCC00" />
+                      </View>
+                    ) : locked ? (
                       <View style={styles.lockedPriceWrap}>
+                        {/* Haqiqiy narx umuman chizilmaydi (avval xira holda ko'rinib turardi) */}
                         <Text style={[styles.ratePrice, { opacity: 0.15 }]} numberOfLines={1}>
-                          {formatNum(item.price, 0)}
+                          ••• •••
                         </Text>
                         <View style={styles.lockedOverlay}>
                           <Ionicons name="lock-closed" size={11} color="#FFCC00" />
@@ -812,11 +860,14 @@ export function PassengerHome() {
                       </View>
                     ) : (
                       <View style={styles.rateRightGroup}>
-                        <Text style={styles.ratePrice}>{formatNum(item.price, 0)} so'm</Text>
+                        <PulseOnChange value={item.price}>
+                          <Text style={styles.ratePrice}>{formatNum(item.price, 0)} so'm</Text>
+                        </PulseOnChange>
                         <Ionicons name="open-outline" size={12} color="#FFCC00" />
                       </View>
                     )}
                   </Pressable>
+                  </FadeIn>
                 );
               })
             )}
@@ -920,7 +971,7 @@ export function PassengerHome() {
 
         {/* BOSILGANDAN SO'NG: 1-YO'L, 2-YO'L TUGMALARI VA TARIFLAR */}
         {calculated ? (
-          <View style={{ gap: 8 }}>
+          <FadeIn key="calc" style={{ gap: 8 }} distance={16}>
             {/* YO'LLARNI TANLASH QATORI (1-yo'l, 2-yo'l...) */}
             {availableRoutesList.length > 1 ? (
               <View style={styles.routeSelectRow}>
@@ -976,9 +1027,9 @@ export function PassengerHome() {
                 );
               })}
             </View>
-          </View>
+          </FadeIn>
         ) : (
-          <View style={{ gap: 8 }}>
+          <FadeIn key="compare" style={{ gap: 8 }} from="scale">
 
             {/* KATTA SARIQ "NARXLARNI TAQQOSLASH" TUGMASI */}
             <Pressable
@@ -992,7 +1043,7 @@ export function PassengerHome() {
                 <Text style={styles.actionButtonText}>{t("passenger.compare")}</Text>
               )}
             </Pressable>
-          </View>
+          </FadeIn>
         )}
       </View>
 
@@ -1000,22 +1051,8 @@ export function PassengerHome() {
       <AppDrawer visible={menuOpen} onClose={() => setMenuOpen(false)} />
 
       {/* 0. KIRISHDA — TURGAN JOY ANIQLANGUNCHA LOADING EKRANI */}
-      {locating ? (
-        <View style={[styles.loadingOverlay, { backgroundColor: colors.bg }]}>
-          <Image
-            source={require("@/assets/logo.png")}
-            style={{ width: 72, height: 72, borderRadius: 18 }}
-            resizeMode="contain"
-          />
-          <Text style={[styles.loadingTitle, { color: colors.ink }]}>
-            Taxi<Text style={{ color: colors.brandDark }}>Scan</Text>
-          </Text>
-          <ActivityIndicator color="#FFCC00" size="large" style={{ marginTop: 18 }} />
-          <Text style={[styles.loadingSub, { color: colors.inkMuted }]}>
-            {t("common.loading")}
-          </Text>
-        </View>
-      ) : null}
+      <BrandSplashOverlay visible={locating} subtitle={t("common.loading")} />
+
 
       {/* 6. MANZIL TANLASH — TO'LIQ EKRAN (qidiruv + xaritadan tanlash) */}
       <AddressInput
@@ -1122,21 +1159,6 @@ const styles = StyleSheet.create({
     color: "#FFCC00",
     letterSpacing: 0.3,
   },
-  timerBadge: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 3,
-    backgroundColor: "rgba(255, 204, 0, 0.16)",
-    paddingHorizontal: 5,
-    paddingVertical: 1.5,
-    borderRadius: 6,
-  },
-  timerBadgeText: {
-    fontSize: 11,
-    fontWeight: "900",
-    color: "#FFCC00",
-    fontVariant: ["tabular-nums"],
-  },
   topRightCardBody: {
     borderRadius: 18,
     paddingHorizontal: 14,
@@ -1213,6 +1235,17 @@ const styles = StyleSheet.create({
     elevation: 8,
     zIndex: 35,
   },
+
+  /* Narx kartasidagi xato va bo'sh holat */
+  rateErrorRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    paddingVertical: 4,
+    maxWidth: 170,
+  },
+  rateErrorTxt: { flex: 1, fontSize: 10.5, fontWeight: "700", color: "#EF4444" },
+  rateEmptyTxt: { fontSize: 11, fontWeight: "700", opacity: 0.7, paddingVertical: 6, maxWidth: 160 },
 
   /* Pastki Card va Tugmalar Wrapper */
   bottomCardWrap: {

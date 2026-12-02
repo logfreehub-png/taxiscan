@@ -68,6 +68,7 @@ class EstimateView(APIView):
             user=request.user,
             stops=d.get("stops") or [],
             searcher_key=_searcher_key(request),
+            wait_live=not d.get("progressive"),
         )
         record_route_search(request.user, d, result)
         return Response(result)
@@ -129,6 +130,22 @@ class SiteSettingView(APIView):
     def get(self, request):
         s = SiteSetting.get_solo()
         return Response({"brand_color": s.brand_color, "default_theme": s.default_theme})
+
+
+class AppVersionView(APIView):
+    """Mobil ilova uchun minimal (majburiy) versiya. ?platform=android|ios"""
+    permission_classes = [permissions.AllowAny]
+    authentication_classes = []
+
+    def get(self, request):
+        s = SiteSetting.get_solo()
+        platform = request.query_params.get("platform", "android")
+        min_version = s.ios_min_version if platform == "ios" else s.android_min_version
+        return Response({
+            "min_version": (min_version or "").strip(),
+            "message": s.update_message,
+            "android_package": "uz.taxiscan.app",
+        })
 
 
 class ReverseGeocodeView(APIView):

@@ -24,6 +24,7 @@ import { useI18n } from "@/i18n";
 import { apiPatch, apiPost, apiUpload } from "@/lib/api/client";
 import { useIsPremium } from "@/lib/subscription";
 import { PaywallSheet } from "@/components/PaywallSheet";
+import { AnimatedModal } from "@/components/ui/motion";
 
 export function ProfileScreen() {
   const { colors, mode, setMode } = useTheme();
@@ -382,8 +383,7 @@ function EditProfileModal({
   const previewUri = avatarUri || user?.avatar_url || null;
 
   return (
-    <Modal visible={visible} animationType="slide" transparent onRequestClose={onClose}>
-      <View style={styles.pwOverlay}>
+    <AnimatedModal visible={visible} variant="sheet" backdropColor="rgba(0,0,0,0.5)" onRequestClose={onClose}>
         <View style={[styles.pwSheet, { backgroundColor: colors.bg, paddingBottom: insets.bottom + 16 }]}>
           <View style={styles.pwHead}>
             <Text style={{ color: colors.ink, fontSize: 18, fontWeight: "900" }}>
@@ -478,8 +478,7 @@ function EditProfileModal({
             </Pressable>
           </View>
         </View>
-      </View>
-    </Modal>
+    </AnimatedModal>
   );
 }
 
@@ -577,8 +576,7 @@ function ChangePasswordModal({
   const inputStyle = { backgroundColor: colors.card, borderColor: colors.line, color: colors.ink };
 
   return (
-    <Modal visible={visible} animationType="slide" transparent onRequestClose={onClose}>
-      <View style={styles.pwOverlay}>
+    <AnimatedModal visible={visible} variant="sheet" backdropColor="rgba(0,0,0,0.5)" onRequestClose={onClose}>
         <View style={[styles.pwSheet, { backgroundColor: colors.bg, paddingBottom: insets.bottom + 16 }]}>
           <View style={styles.pwHead}>
             <Text style={{ color: colors.ink, fontSize: 18, fontWeight: "900" }}>
@@ -682,8 +680,7 @@ function ChangePasswordModal({
             </View>
           )}
         </View>
-      </View>
-    </Modal>
+    </AnimatedModal>
   );
 }
 
@@ -793,7 +790,6 @@ const styles = StyleSheet.create({
     borderWidth: 1.5,
     marginTop: 4,
   },
-  pwOverlay: { flex: 1, backgroundColor: "rgba(0,0,0,0.5)", justifyContent: "flex-end" },
   pwSheet: {
     borderTopLeftRadius: radius.xl,
     borderTopRightRadius: radius.xl,
