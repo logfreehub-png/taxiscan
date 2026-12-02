@@ -116,6 +116,8 @@ export interface EstimateResponse {
   routes?: RouteFromApi[];
   results: PriceRow[];
   current_surge: number;
+  /** Bu yo'nalishda ishlamaydigan brendlar (hududdan tashqari, shaharlararo, tarif yo'q) */
+  unavailable_services?: { brand: string; area: string; reason: string }[];
 }
 
 export interface DemandRegion {

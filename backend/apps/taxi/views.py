@@ -16,6 +16,7 @@ from . import services as taxi_services
 from . import routing as taxi_routing
 from . import demand as taxi_demand
 from .history import record_route_search, record_local_search
+from .zones import load_zone
 from datetime import timedelta
 from .providers.formula import calculate_price, current_surge, tashkent_now
 
@@ -86,6 +87,39 @@ class QuickLocalView(APIView):
         )
         record_local_search(request.user, d["lat"], d["lng"], result)
         return Response(result)
+
+
+class CoverageZonesView(APIView):
+    """Poligonli xizmat hududiga ega brendlar (masalan WB Taxi) — xaritada qizil zona chizish uchun.
+
+    Har brend bittadan: polygons — xizmat hududi, exclusions — ichidagi ishlamaydigan
+    zonalar. country — qizil zona chiziladigan davlat chegarasi (O'zbekiston, faqat
+    tashqi ringlar). Koordinatalar GeoJSON tartibida: [lng, lat].
+    """
+    permission_classes = [permissions.AllowAny]
+    _country = None
+
+    @classmethod
+    def country_rings(cls):
+        if cls._country is None:
+            cls._country = [poly[0] for poly in load_zone("uzbekistan")["coordinates"]]
+        return cls._country
+
+    def get(self, request):
+        zones = {}
+        for s in TaxiService.objects.filter(is_active=True).order_by("sort_order"):
+            c = s.coverage_area or {}
+            brand = s.brand or s.name
+            if not c.get("polygons") or brand in zones:
+                continue
+            zones[brand] = {
+                "brand": brand,
+                "color": s.color,
+                "label": c.get("label", ""),
+                "polygons": c["polygons"],
+                "exclusions": c.get("exclusions") or [],
+            }
+        return Response({"results": list(zones.values()), "country": self.country_rings()})
 
 
 class SiteSettingView(APIView):

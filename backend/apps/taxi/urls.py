@@ -13,6 +13,7 @@ from .views import (
     LivePricesView,
     DriverDemandView,
     SiteSettingView,
+    CoverageZonesView,
 )
 
 router = DefaultRouter()
@@ -30,5 +31,6 @@ urlpatterns = [
     path("geocode/search/", GeocodeSearchView.as_view(), name="geocode-search"),
     path("route/", RouteView.as_view(), name="route"),
     path("site-settings/", SiteSettingView.as_view(), name="site-settings"),
+    path("coverage-zones/", CoverageZonesView.as_view(), name="coverage-zones"),
     path("", include(router.urls)),
 ]

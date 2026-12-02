@@ -141,9 +141,28 @@ def aggregate_estimates(
     # sababi esa unavailable_services'da qaytariladi (brend bo'yicha bittadan).
     services = []
     unavailable = {}
+    tier_gaps = {}  # brand -> shahar: hudud ichida, lekin ba'zi tariflari yo'q
     for s in all_services:
-        if s.covers_point(start_lat, start_lng) and s.covers_point(end_lat, end_lng):
+        in_both = s.covers_area(start_lat, start_lng) and s.covers_area(end_lat, end_lng)
+        if in_both and not s.same_city(start_lat, start_lng, end_lat, end_lng):
+            # Shaharlararo (Toshkent → Farg'ona) — xizmat faqat bir shahar ichida yuradi
+            brand = s.brand or s.name
+            if brand not in unavailable:
+                a, b = s.area_name_at(start_lat, start_lng), s.area_name_at(end_lat, end_lng)
+                unavailable[brand] = {
+                    "brand": brand,
+                    "area": a,
+                    "reason": f"{brand} shaharlararo ishlamaydi ({a} → {b}) — "
+                              f"faqat bitta shahar ichida",
+                }
+        elif s.covers_point(start_lat, start_lng) and s.covers_point(end_lat, end_lng):
             services.append(s)
+        elif in_both:
+            # Masalan WB Buxoroda: Start/Comfort bor, Comfort+/Business yo'q — faqat shu
+            # tarif tushadi, brendning o'zi ro'yxatda qoladi
+            missing_at = (start_lat, start_lng) if not s.tier_available_at(start_lat, start_lng) \
+                else (end_lat, end_lng)
+            tier_gaps.setdefault(s.brand or s.name, s.area_name_at(*missing_at))
         else:
             brand = s.brand or s.name
             if brand not in unavailable:
@@ -153,8 +172,20 @@ def aggregate_estimates(
                     "brand": brand,
                     "area": area,
                     "reason": f"{brand} faqat {area} ichida ishlaydi — "
-                              f"{out_point} manzili hudud tashqarisida",
+                              f"{out_point} manzili xizmat ko'rsatilmaydigan zonada",
                 }
+    tier_names = {"econom": "Start", "comfort": "Comfort", "comfort_plus": "Comfort+",
+                  "business": "Business"}
+    for brand, area in tier_gaps.items():
+        if brand in unavailable:
+            continue
+        have = [tier_names.get(s.tier, s.tier) for s in services if (s.brand or s.name) == brand]
+        unavailable[brand] = {
+            "brand": brand,
+            "area": area,
+            "reason": f"{brand} {area}da faqat {', '.join(have)} tariflari ishlaydi"
+                      if have else f"{brand} {area}da bu tariflarda ishlamaydi",
+        }
     unavailable_services = list(unavailable.values())
 
     if not services:
@@ -576,7 +607,18 @@ def quick_local_prices(lat: float, lng: float, sample_distance_km: float = 5.0):
     """Haydovchi turgan joydan sample uzoqlikdagi joyga sample narxlar."""
     import math
     delta = sample_distance_km / 111.0
-    end_lat = lat + delta * math.cos(math.radians(45))
-    end_lng = lng + delta * math.sin(math.radians(45))
+
+    def end_at(deg):
+        return (lat + delta * math.cos(math.radians(deg)),
+                lng + delta * math.sin(math.radians(deg)))
+
+    # Namunaviy manzil yo'nalishi: odatda shimoli-sharq (45°), lekin u hudud cheklangan
+    # xizmat (WB) zonasidan chiqib qolsa — shu yerda ishlaydigan xizmatlarning ko'pi
+    # qamraydigan yo'nalish olinadi (aks holda kichik shaharda WB umuman ko'rinmaydi).
+    here = [s for s in TaxiService.objects.filter(is_active=True) if s.covers_point(lat, lng)]
+    end_lat, end_lng = max(
+        (end_at(deg) for deg in (45, 135, 225, 315, 0, 90, 180, 270)),
+        key=lambda e: sum(s.covers_point(*e) for s in here),
+    )
     # Sun'iy namunaviy marshrut — telefonni band qilmaymiz (live=False)
     return aggregate_estimates(lat, lng, end_lat, end_lng, save=False, live=False)

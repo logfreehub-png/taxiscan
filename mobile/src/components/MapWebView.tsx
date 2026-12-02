@@ -27,6 +27,18 @@ export interface MapZone {
   color?: string;
 }
 
+/** Taksi xizmati ishlamaydigan hudud (WB Taxi uslubidagi qizil zona). */
+export interface MapRestrictedZone {
+  brand: string;
+  label?: string;
+  /** Xizmat hududi — qizil qatlamdagi "teshiklar", [lat, lng] */
+  areas: [number, number][][];
+  /** Hudud ichidagi ishlamaydigan zonalar — qizil bo'lib chiziladi */
+  exclusions: [number, number][][];
+  /** Qizil zona chiziladigan davlat chegarasi (O'zbekiston); birinchisi — asosiy hudud */
+  country?: [number, number][][];
+}
+
 export interface MapWebViewHandle {
   /** Xaritani berilgan koordinataga markazlash */
   recenter: (lat: number, lng: number, zoom?: number) => void;
@@ -40,6 +52,7 @@ interface Props {
   markers?: MapMarker[];
   routes?: MapRoute[];
   zones?: MapZone[];
+  restricted?: MapRestrictedZone[];
   userLoc?: { lat: number; lng: number } | null;
   onCenterChange?: (lat: number, lng: number) => void;
   onRoutePress?: (id: number) => void;
@@ -48,7 +61,7 @@ interface Props {
 }
 
 function buildHtml(props: Props): string {
-  const { mode, isDark, center, zoom = 15, markers = [], routes = [], zones = [], userLoc = null } = props;
+  const { mode, isDark, center, zoom = 15, markers = [], routes = [], zones = [], restricted = [], userLoc = null } = props;
   const c = center || TASHKENT;
   // Kalitsiz (tekin) OpenStreetMap plitkalari. Qorong'i rejimda CSS filtr bilan
   // xaritani qoraytiramiz — CartoCDN endi API kalit talab qiladi ("API KEY REQUIRED").
@@ -57,13 +70,16 @@ function buildHtml(props: Props): string {
   const markersJson = JSON.stringify(markers);
   const routesJson = JSON.stringify(routes);
   const zonesJson = JSON.stringify(zones);
+  const restrictedJson = JSON.stringify(restricted);
 
   const pinOuter = isDark ? "#FFCC00" : "#0F1216";
   const pinInner = isDark ? "#FFFFFF" : "#FFCC00";
   const pinCore = isDark ? "#FFCC00" : "#0F1216";
 
-  // Markaziy statik poydevor belgisi — faqat markerlar va yo'l chizig'i bo'lmaganda ko'rinadi (dublikat pinni oldini olish)
-  const showCenterPin = mode === "picker" && markers.length === 0 && routes.length === 0;
+  // Markaziy statik pin — picker rejimida yo'l chizig'i bo'lmaganda ko'rinadi. Boshlanish (A)
+  // markeri bo'lsa dublikat bo'lmasligi uchun ko'rsatilmaydi; boshqa markerlar (B, C) xalaqit bermaydi.
+  const showCenterPin =
+    mode === "picker" && routes.length === 0 && !markers.some((m) => m.type === "start");
 
   const pinHtml = showCenterPin
     ? `<div id="pin">
@@ -131,6 +147,7 @@ ${pinHtml}
   var markers = ${markersJson};
   var routes = ${routesJson};
   var zones = ${zonesJson};
+  var restricted = ${restrictedJson};
   var userLoc = ${userLoc ? JSON.stringify(userLoc) : "null"};
   var DARK = ${isDark ? "true" : "false"};
 
@@ -150,6 +167,21 @@ ${pinHtml}
       + '</svg>';
     return L.divIcon({ className: 'tn-pin', iconSize: [w, h], iconAnchor: [w/2, h], html: svg });
   }
+
+  // 0. Qizil zona (WB Taxi uslubi): O'zbekiston ichida xizmat hududidan tashqari hamma joy
+  //    qizil (qo'shni davlatlar emas), hudud ichidagi ishlamaydigan zonalar ham qizil.
+  //    Bosishni ushlamaydi.
+  var RZ_STYLE = { color: '#FF5A1F', weight: 1.5, opacity: 0.9,
+                   fillColor: '#E0401A', fillOpacity: DARK ? 0.28 : 0.18, interactive: false };
+  var WORLD = [[36, 54], [36, 76], [47, 76], [47, 54]]; // chegara kelmasa — zaxira
+  (restricted || []).forEach(function(z){
+    var country = (z.country && z.country.length) ? z.country : [WORLD];
+    // Asosiy hudud + xizmat hududlari teshik sifatida; eksklavlar (So'x va b.) alohida
+    var parts = [[country[0]].concat(z.areas || [])];
+    country.slice(1).forEach(function(r){ parts.push([r]); });
+    L.polygon(parts, RZ_STYLE).addTo(map);
+    (z.exclusions || []).forEach(function(ring){ L.polygon(ring, RZ_STYLE).addTo(map); });
+  });
 
   // 1. Haqiqiy ko'cha geometriyasi yo'l chizig'ini (Polyline) chizish
   var routeBounds = [];
@@ -184,7 +216,8 @@ ${pinHtml}
   }
 
   // 3. Marshrut chizilgan bo'lsa xaritani barcha nuqtalarga moslab joylash
-  if (routeBounds.length > 1) {
+  //    (markaziy pin turganda emas — aks holda A nuqta o'zi siljib ketadi)
+  if (routeBounds.length > 1 && !SHOW_PIN) {
     try { map.fitBounds(routeBounds, { padding: [60, 60], maxZoom: 16 }); } catch(e){}
   }
 
@@ -268,6 +301,7 @@ export const MapWebView = forwardRef<MapWebViewHandle, Props>(function MapWebVie
       JSON.stringify(props.markers),
       JSON.stringify(props.routes),
       JSON.stringify(props.zones),
+      JSON.stringify(props.restricted),
       JSON.stringify(props.userLoc),
     ]
   );

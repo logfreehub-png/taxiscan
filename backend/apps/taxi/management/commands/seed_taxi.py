@@ -7,6 +7,7 @@ TaxiNarx ma'lumotlar bazasini boshlang'ich ma'lumotlar bilan to'ldirish:
 from django.core.management.base import BaseCommand
 from django.contrib.auth import get_user_model
 from apps.taxi.models import TaxiService, Region
+from apps.taxi.zones import load_zone
 
 User = get_user_model()
 
@@ -46,14 +47,15 @@ BRANDS = {
         # Ilova (uz.wildberries.taxi.client) manifestidagi sxema: wb-taxi://ride
         "deeplink_template": "wb-taxi://ride?"
                              "from={start_lat},{start_lng}&to={end_lat},{end_lng}",
-        # WB Taxi faqat Toshkent shahri ichida ishlaydi — shahar chegarasi (bbox,
-        # ozgina zaxira bilan): g'arbda Uchtepa, sharqda Bektemir/TTZ, shimolda
-        # Yunusobod, janubda Yangihayot. Chirchiq/G'azalkent/Chimyon TASHQARIDA.
-        "coverage_area": {
-            "label": "Toshkent shahri",
-            "min_lat": 41.16, "max_lat": 41.42,
-            "min_lng": 69.10, "max_lng": 69.47,
-        },
+        # WB Taxi faqat o'z hududida ishlaydi: Toshkent shahri (atrofi bilan) va
+        # Chirchiq yo'lagi, Samarqand, Buxoro (Kogon tomoni bilan), Namangan,
+        # Farg'ona (Yangi Marg'ilon bilan) va Andijon; Toshkentda
+        # Chorsu atrofidagi ikki zona ichida ishlamaydi.
+        # Chegaralar ilova xaritasidagi qizil zonadan o'lchangan (zones/wb_taxi.json);
+        # tariflar shahar bo'yicha: Toshkent — hammasi, Samarqand — Start/Comfort/Comfort+,
+        # Buxoro va vodiy — faqat Start/Comfort (polygon_meta). Shaharlararo yurmaydi:
+        # A va B bitta shaharda bo'lishi kerak (polygon_meta.city).
+        "coverage_area": load_zone("wb_taxi"),
     },
     "mytaxi": {
         "name": "MyTaxi",

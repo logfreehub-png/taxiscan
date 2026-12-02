@@ -16,23 +16,28 @@ import { Button } from "@/components/ui/Button";
 import { MapWebView, type MapWebViewHandle } from "@/components/MapWebView";
 import { reverseGeocode, shortenLabel } from "@/lib/api/geocoding";
 import type { AddressValue } from "@/components/AddressInput";
+import { useCoverageZones, snapToServiceArea } from "@/lib/coverageZones";
 
 export function MapPicker({
   visible,
   title,
   initial,
   onConfirm,
+  onPick,
   onClose,
 }: {
   visible: boolean;
   title: string;
   initial?: AddressValue | null;
   onConfirm: (v: AddressValue) => void;
+  /** Xarita to'xtab, manzil aniqlanishi bilan (tasdiqsiz) chaqiriladi */
+  onPick?: (v: AddressValue) => void;
   onClose: () => void;
 }) {
   const { colors, isDark } = useTheme();
   const insets = useSafeAreaInsets();
   const mapRef = useRef<MapWebViewHandle>(null);
+  const coverageZones = useCoverageZones();
 
   // lat/lng 0 bo'lsa (bo'sh manzil) — initial yo'q deb hisoblaymiz (aks holda okean markazda turadi)
   const hasInitial = Boolean(initial && initial.lat !== 0 && initial.lng !== 0);
@@ -50,18 +55,29 @@ export function MapPicker({
 
   // Xarita to'xtaganda — markazni reverse-geocode qilamiz (debounce)
   const handleCenter = (lat: number, lng: number) => {
+    // Qizil zonaga tushsa — eng yaqin ishlaydigan joyga qaytaramiz (keyin qayta chaqiriladi)
+    const fix = snapToServiceArea(coverageZones, lat, lng);
+    if (fix) {
+      mapRef.current?.recenter(fix.lat, fix.lng);
+      return;
+    }
     setCenter({ lat, lng });
     if (geoTimer.current) clearTimeout(geoTimer.current);
     setGeoLoading(true);
     const reqId = ++lastReq.current;
     geoTimer.current = setTimeout(async () => {
+      let picked = `${lat.toFixed(4)}, ${lng.toFixed(4)}`;
       try {
         const geo = await reverseGeocode(lat, lng);
-        if (reqId === lastReq.current) {
-          setLabel(shortenLabel(geo.label) || `${lat.toFixed(4)}, ${lng.toFixed(4)}`);
-        }
+        picked = shortenLabel(geo.label) || picked;
       } catch {
-        if (reqId === lastReq.current) setLabel(`${lat.toFixed(4)}, ${lng.toFixed(4)}`);
+        /* koordinata bilan qoladi */
+      }
+      try {
+        if (reqId === lastReq.current) {
+          setLabel(picked);
+          onPick?.({ label: picked, lat, lng }); // real vaqtda — tasdiqlash shart emas
+        }
       } finally {
         if (reqId === lastReq.current) setGeoLoading(false);
       }
@@ -125,6 +141,7 @@ export function MapPicker({
             center={start}
             zoom={hasInitial ? 16 : 14}
             onCenterChange={handleCenter}
+            restricted={coverageZones}
             style={styles.flex}
           />
 
@@ -164,7 +181,7 @@ export function MapPicker({
             </View>
           </View>
           <Button
-            title="Tasdiqlash"
+            title={onPick ? "Tayyor" : "Tasdiqlash"}
             onPress={confirm}
             icon={<Ionicons name="checkmark" size={18} color="#0F1216" />}
           />

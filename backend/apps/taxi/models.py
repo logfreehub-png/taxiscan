@@ -33,6 +33,11 @@ class TaxiService(models.Model):
     # Bo'sh bo'lsa cheklov yo'q. Format:
     #   {"label": "Toshkent shahri", "min_lat": 41.16, "max_lat": 41.42,
     #    "min_lng": 69.10, "max_lng": 69.47}
+    # Aniq chegara uchun ixtiyoriy poligonlar ([lng, lat] ringlar, GeoJSON tartibi):
+    #   "polygons": [...]   — xizmat hududi (bbox o'rniga shu tekshiriladi)
+    #   "polygon_meta": [{"name": "Buxoro", "tiers": ["econom", "comfort"]}, ...]
+    #                       — har poligon (shahar) nomi va undagi tariflar, polygons tartibida
+    #   "exclusions": [...] — hudud ichidagi ishlamaydigan zonalar (masalan Chorsu)
     coverage_area = models.JSONField(
         "Xizmat hududi (bbox)", null=True, blank=True,
         help_text='Masalan: {"label": "Toshkent shahri", "min_lat": 41.16, '
@@ -54,17 +59,65 @@ class TaxiService(models.Model):
         return self.name
 
     def covers_point(self, lat, lng) -> bool:
-        """Nuqta xizmat hududi ichidami. Hudud kiritilmagan bo'lsa — har doim True."""
+        """Nuqtada shu xizmat (shu tarif bilan) ishlaydimi. Hudud kiritilmagan bo'lsa — True."""
+        return self.covers_area(lat, lng) and self.tier_available_at(lat, lng)
+
+    def covers_area(self, lat, lng) -> bool:
+        """Nuqta xizmat hududi ichidami (tarifdan qat'i nazar)."""
         c = self.coverage_area
         if not c:
             return True
         try:
-            return (
-                c["min_lat"] <= lat <= c["max_lat"]
-                and c["min_lng"] <= lng <= c["max_lng"]
-            )
-        except (KeyError, TypeError):
+            if not (c["min_lat"] <= lat <= c["max_lat"]
+                    and c["min_lng"] <= lng <= c["max_lng"]):
+                return False
+            if c.get("polygons") and self._polygon_index(lat, lng) is None:
+                return False
+            return not any(_point_in_ring(lng, lat, r) for r in c.get("exclusions") or [])
+        except (KeyError, TypeError, ValueError, IndexError):
             return True  # noto'g'ri to'ldirilgan bo'lsa xizmatni yashirmaymiz
+
+    def tier_available_at(self, lat, lng) -> bool:
+        """Shu tarif nuqta joylashgan shaharda bormi (masalan WB Buxoroda faqat Start/Comfort)."""
+        meta = self._meta_at(lat, lng)
+        tiers = meta.get("tiers") if meta else None
+        return not tiers or not self.tier or self.tier in tiers
+
+    def same_city(self, lat1, lng1, lat2, lng2) -> bool:
+        """Ikki nuqta bitta shahar hududidami (WB shaharlararo yurmaydi: Toshkent→Farg'ona yo'q).
+        Shahar ma'lumoti (polygon_meta.city) bo'lmasa — cheklov yo'q."""
+        a, b = self._meta_at(lat1, lng1), self._meta_at(lat2, lng2)
+        if not a or not b or not a.get("city") or not b.get("city"):
+            return True
+        return a["city"] == b["city"]
+
+    def area_name_at(self, lat, lng) -> str:
+        """Nuqta joylashgan hudud (shahar) nomi; bo'lmasa — umumiy yorliq."""
+        meta = self._meta_at(lat, lng)
+        return (meta or {}).get("name") or (self.coverage_area or {}).get("label") or ""
+
+    def _polygon_index(self, lat, lng):
+        for i, ring in enumerate((self.coverage_area or {}).get("polygons") or []):
+            if _point_in_ring(lng, lat, ring):
+                return i
+        return None
+
+    def _meta_at(self, lat, lng):
+        try:
+            i = self._polygon_index(lat, lng)
+            meta = (self.coverage_area or {}).get("polygon_meta") or []
+            return meta[i] if i is not None and i < len(meta) else None
+        except (TypeError, ValueError, IndexError):
+            return None
+
+
+def _point_in_ring(x, y, ring) -> bool:
+    """Ray casting: (x=lng, y=lat) nuqta [lng, lat] ring ichidami."""
+    inside = False
+    for (x1, y1), (x2, y2) in zip(ring, ring[1:] + ring[:1]):
+        if (y1 > y) != (y2 > y) and x < (x2 - x1) * (y - y1) / (y2 - y1) + x1:
+            inside = not inside
+    return inside
 
 
 class Region(models.Model):

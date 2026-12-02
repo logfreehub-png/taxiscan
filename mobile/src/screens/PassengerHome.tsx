@@ -33,6 +33,7 @@ import { useIsPremium, canSearchToday, markSearchUsed, isFreeVisibleIndex } from
 import { PaywallSheet } from "@/components/PaywallSheet";
 import { useI18n } from "@/i18n";
 import { useGeoIntentStore } from "@/lib/geoIntent";
+import { useCoverageZones, snapToServiceArea } from "@/lib/coverageZones";
 
 // Yo'lovchi kartasidagi qisqa kod -> backend brend kodi (deeplink to'g'ri ilovaga borsin)
 const BRAND_CODE: Record<string, string> = {
@@ -54,6 +55,21 @@ interface QuickRateItem {
   ionIcon?: keyof typeof Ionicons.glyphMap;
 }
 
+/**
+ * Backend bu brendni hudud sababli "ishlamaydi" deganmi (hududdan tashqari, shaharlararo,
+ * tarif yo'q). Jonli narx kelmagan holatlar (area bo'sh) bu yerga kirmaydi.
+ */
+function isBrandOff(res: EstimateResponse, pattern: string): boolean {
+  return (res.unavailable_services || []).some(
+    (u) => !!u.area && u.brand.toLowerCase().includes(pattern)
+  );
+}
+
+/** Narxi aniqlanmagan (null) brendlarni kartadan olib tashlaydi */
+function withPrices(items: (Omit<QuickRateItem, "price"> & { price: number | null })[]): QuickRateItem[] {
+  return items.filter((i): i is QuickRateItem => i.price !== null);
+}
+
 export function PassengerHome() {
   const { colors, isDark, setMode } = useTheme();
   const insets = useSafeAreaInsets();
@@ -62,6 +78,7 @@ export function PassengerHome() {
   const isPremium = useIsPremium();
   const { t } = useI18n();
   const mapRef = useRef<MapWebViewHandle>(null);
+  const coverageZones = useCoverageZones();
 
   const TARIFS_LIST = useMemo(
     () => [
@@ -144,8 +161,11 @@ export function PassengerHome() {
         }
 
         if (pos) {
-          const lat = pos.coords.latitude;
-          const lng = pos.coords.longitude;
+          // GPS qizil zonada bo'lsa — A nuqta eng yaqin ishlaydigan joyga qo'yiladi
+          // (foydalanuvchi nuqtasi esa haqiqiy joyida ko'rinadi)
+          const fix = snapToServiceArea(coverageZones, pos.coords.latitude, pos.coords.longitude);
+          const lat = fix ? fix.lat : pos.coords.latitude;
+          const lng = fix ? fix.lng : pos.coords.longitude;
           const geo = await reverseGeocode(lat, lng).catch(() => null);
 
           const currentPos = {
@@ -154,7 +174,7 @@ export function PassengerHome() {
             lng,
           };
           setStart(currentPos);
-          setUserLocation({ lat, lng });
+          setUserLocation({ lat: pos.coords.latitude, lng: pos.coords.longitude });
 
           mapRef.current?.recenter(lat, lng, 16);
           await fetchQuickLocalRates(lat, lng);
@@ -189,26 +209,39 @@ export function PassengerHome() {
     }).catch(() => null);
 
     if (r && r.results && r.results.length > 0) {
-      const getPrice = (pattern: string, fallback: number) => {
+      const getPrice = (pattern: string, fallback: number): number | null => {
         const item = r.results.find((x) => x.service.code.toLowerCase().includes(pattern));
-        return item?.price_uzs || fallback;
+        if (item?.price_uzs) return item.price_uzs;
+        // Bu joyda ishlamaydigan brend (masalan WB qizil zonada) — o'ylab topilgan narx ko'rsatilmaydi
+        return isBrandOff(r, pattern) ? null : fallback;
       };
 
-      const rawItems: QuickRateItem[] = [
+      const rawItems = withPrices([
         { code: "yandex", name: "Yandex", price: getPrice("yandex", 10000), iconBg: "#FFCC00", ionIcon: "car" },
         { code: "uklon", name: "Uklon", price: getPrice("uklon", 13000), iconBg: "#1A1F26", ionIcon: "navigate" },
         { code: "wb", name: "WB", price: getPrice("wb", 14000), iconBg: "#E6007E", badgeText: "WB" },
         { code: "fasten", name: "Fasten", price: getPrice("fast", 12000), iconBg: "#E53935", badgeText: "F" },
         { code: "mytaxi", name: "MyTaxi", price: getPrice("mytaxi", 15000), iconBg: "#10B981", badgeText: "MT" },
-      ];
+      ]);
 
       rawItems.sort((a, b) => a.price - b.price);
       setQuickRates(rawItems);
     }
   };
 
-  // Xarita markazi o'zgarganda A nuqta manzilini yangilash
+  // Xarita markazi o'zgarganda A nuqta manzilini yangilash (Yandex kabi — darhol, tasdiqsiz)
+  const quickRatesTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const onMapCenterChange = async (lat: number, lng: number) => {
+    // Pin qizil zonaga tushsa — xaritani eng yaqin ishlaydigan joyga qaytaramiz;
+    // qaytgandan keyin bu funksiya yangi (to'g'ri) markaz bilan qayta chaqiriladi
+    const fix = snapToServiceArea(coverageZones, lat, lng);
+    if (fix) {
+      mapRef.current?.recenter(fix.lat, fix.lng);
+      return;
+    }
+    // "Boshlang'ich tariflar" ham yangi joy bo'yicha yangilanadi
+    if (quickRatesTimer.current) clearTimeout(quickRatesTimer.current);
+    quickRatesTimer.current = setTimeout(() => fetchQuickLocalRates(lat, lng), 500);
     try {
       const geo = await reverseGeocode(lat, lng).catch(() => null);
       if (geo) {
@@ -317,8 +350,27 @@ export function PassengerHome() {
     setPickerModalOpen(false);
   };
 
+  // Xaritadan tanlashda manzil real vaqtda qo'llanadi (Yandex kabi, tasdiqsiz).
+  // Narx har surishda emas — oyna yopilganda bir marta qayta hisoblanadi.
+  const pickerChanged = useRef(false);
+  const applyPickedAddress = (v: AddressValue) => {
+    const cur = activePickerIndex === "start" ? start : destinations[Number(activePickerIndex)];
+    if (cur && Math.abs(cur.lat - v.lat) < 1e-5 && Math.abs(cur.lng - v.lng) < 1e-5) return;
+    pickerChanged.current = true;
+    if (activePickerIndex === "start") {
+      setStart(v);
+    } else {
+      setDestinations((prev) => {
+        const next = [...prev];
+        next[Number(activePickerIndex)] = v;
+        return next;
+      });
+    }
+  };
+
   // A yoki B ikonkasi bosilganda "Lokatsiyadan tanlash" xaritasini darhol ochish
   const openMapPickerFor = (index: number | "start") => {
+    pickerChanged.current = false;
     setActivePickerIndex(index);
     setMapPickerKey((k) => k + 1);
     setMapPickerOpen(true);
@@ -346,7 +398,7 @@ export function PassengerHome() {
     };
     const mult = tierMultipliers[targetTier] || 1.0;
 
-    const getServicePrice = (brandCode: string, baseKmRate: number, baseMinimum: number) => {
+    const getServicePrice = (brandCode: string, baseKmRate: number, baseMinimum: number): number | null => {
       // 1. Backend results dan tanlangan tier ga mos keladigan aniq brend narxini qidirish
       if (res.results && res.results.length > 0) {
         const exact = res.results.find(
@@ -358,6 +410,12 @@ export function PassengerHome() {
         );
         if (exact && exact.price_uzs > 0) {
           return exact.price_uzs;
+        }
+
+        // Brend bu yo'nalishda/tarifda ishlamaydi (WB shaharlararo, Buxoroda Comfort+ yo'q
+        // va h.k.) — boshqa tarif yoki formuladan narx yasamaymiz, kartadan olib tashlanadi
+        if (isBrandOff(res, brandCode)) {
+          return null;
         }
 
         // 2. Base brend narxi bo'lsa tarif ko'paytiruvchisi orqali hisoblash
@@ -377,7 +435,7 @@ export function PassengerHome() {
       return Math.round(calcPrice / 100) * 100;
     };
 
-    const rawItems: QuickRateItem[] = [
+    const rawItems = withPrices([
       {
         code: "yandex",
         name: "Yandex",
@@ -413,7 +471,7 @@ export function PassengerHome() {
         iconBg: "#10B981",
         badgeText: "MT",
       },
-    ];
+    ]);
 
     // HAR DOIM ENG ARZONIDAN ENG QIMMATIGACHA TARTIBLASH (ASCENDING ORDER)
     rawItems.sort((a, b) => a.price - b.price);
@@ -592,7 +650,9 @@ export function PassengerHome() {
   // Kartada ko'rsatiladigan barcha nuqtalar (A, B, C...)
   const mapMarkers: MapMarker[] = useMemo(() => {
     const list: MapMarker[] = [];
-    if (start && start.lat) {
+    // Marshrut hisoblanmaguncha A — xarita markazidagi qo'zg'almas pin (Yandex kabi):
+    // xarita surilsa A real vaqtda yangilanadi. Marker qilib chizilmaydi.
+    if (calculated && start && start.lat) {
       list.push({ lat: start.lat, lng: start.lng, label: "A", type: "start" });
     }
     destinations.forEach((d, i) => {
@@ -606,7 +666,7 @@ export function PassengerHome() {
       }
     });
     return list;
-  }, [start, destinations]);
+  }, [calculated, start, destinations]);
 
   // Backend OSRM dan qaytgan haqiqiy ko'cha geometriyasi yo'llari (1-yo'l, 2-yo'l...)
   const mapRoutes: MapRoute[] = useMemo(() => {
@@ -664,6 +724,7 @@ export function PassengerHome() {
         onCenterChange={onMapCenterChange}
         markers={mapMarkers}
         routes={mapRoutes}
+        restricted={coverageZones}
         style={StyleSheet.absoluteFillObject}
       />
 
@@ -983,9 +1044,16 @@ export function PassengerHome() {
             : `${t("passenger.to")} (${String.fromCharCode(66 + Number(activePickerIndex))})`
         }
         initial={activePickerIndex === "start" ? start : destinations[Number(activePickerIndex)] || null}
-        onClose={() => setMapPickerOpen(false)}
+        onPick={applyPickedAddress}
+        onClose={() => {
+          setMapPickerOpen(false);
+          // Xaritada manzil o'zgargan bo'lsa — narxlar yopilganda bir marta yangilanadi
+          if (pickerChanged.current && calculated) calculateRoutePrices(tier, destinations, start);
+          pickerChanged.current = false;
+        }}
         onConfirm={(v) => {
           setMapPickerOpen(false);
+          pickerChanged.current = false;
           addRecentAddress(v);
           handleConfirmAddress(v);
         }}
