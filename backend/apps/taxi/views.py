@@ -74,6 +74,36 @@ class EstimateView(APIView):
         return Response(result)
 
 
+class RoutePreviewView(APIView):
+    """Manzil tanlanayotganda (xarita surilganda) tezkor ko'rinish: yo'l vaqti va eng arzon narx.
+
+    Telefon probe'si chaqirilmaydi va hech narsa saqlanmaydi (live=False, save=False) —
+    Yandex'dagi "18 min · 29 500 so'm" pufakchasi uchun. Aniq narx "Tayyor" dan keyin
+    odatdagi /estimate/ bilan olinadi.
+    """
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request):
+        try:
+            s_lat, s_lng = float(request.data["start_lat"]), float(request.data["start_lng"])
+            e_lat, e_lng = float(request.data["end_lat"]), float(request.data["end_lng"])
+        except (KeyError, TypeError, ValueError):
+            return Response({"detail": "start_lat, start_lng, end_lat, end_lng kerak"},
+                            status=status.HTTP_400_BAD_REQUEST)
+        tier = request.data.get("tier") or "econom"
+        r = taxi_services.aggregate_estimates(s_lat, s_lng, e_lat, e_lng,
+                                              save=False, live=False)
+        prices = [x["price_uzs"] for x in r["results"]
+                  if x["service"].get("tier") == tier and x.get("price_uzs")]
+        route = r.get("route") or {}
+        return Response({
+            "duration_min": route.get("duration_min"),
+            "distance_km": route.get("distance_km"),
+            "min_price_uzs": min(prices) if prices else None,
+            "geometry": route.get("geometry"),
+        })
+
+
 class QuickLocalView(APIView):
     permission_classes = [permissions.AllowAny]
 
@@ -118,6 +148,8 @@ class CoverageZonesView(APIView):
                 "color": s.color,
                 "label": c.get("label", ""),
                 "polygons": c["polygons"],
+                # Har poligonning shahri (polygons tartibida) — marshrut faqat bitta shahar ichida
+                "cities": [m.get("city") or m.get("name") or "" for m in (c.get("polygon_meta") or [])],
                 "exclusions": c.get("exclusions") or [],
             }
         return Response({"results": list(zones.values()), "country": self.country_rings()})

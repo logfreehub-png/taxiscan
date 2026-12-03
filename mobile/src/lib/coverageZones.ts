@@ -7,6 +7,7 @@ interface CoverageZoneDto {
   color: string;
   label: string;
   polygons: [number, number][][]; // [lng, lat]
+  cities?: string[]; // har poligonning shahri, polygons tartibida
   exclusions: [number, number][][];
 }
 
@@ -27,6 +28,7 @@ function loadZones(): Promise<MapRestrictedZone[]> {
           brand: z.brand,
           label: z.label,
           areas: z.polygons.map(toLatLng),
+          cities: z.cities || [],
           exclusions: z.exclusions.map(toLatLng),
           country,
         }));
@@ -60,6 +62,41 @@ export function isInServiceArea(zones: MapRestrictedZone[], lat: number, lng: nu
   );
 }
 
+/**
+ * Nuqta joylashgan shahar (WB hududi bo'yicha); qizil zonada bo'lsa — null.
+ * Marshrut faqat bitta shahar ichida bo'ladi: A va B ning shahri bir xil bo'lishi kerak.
+ */
+export function cityAt(zones: MapRestrictedZone[], lat: number, lng: number): string | null {
+  for (const z of zones) {
+    if (z.exclusions.some((r) => inRing(lat, lng, r))) return null;
+    const i = z.areas.findIndex((r) => inRing(lat, lng, r));
+    if (i >= 0) return (z.cities && z.cities[i]) || z.label || "";
+  }
+  return null;
+}
+
+/**
+ * Nuqta qaysi shahar chegarasi ichida — shahar ichidagi qizil zonalarni (Chorsu kabi)
+ * hisobga olmasdan. Shahar tashqarisida bo'lsa — null.
+ */
+export function cityAround(zones: MapRestrictedZone[], lat: number, lng: number): string | null {
+  for (const z of zones) {
+    const i = z.areas.findIndex((r) => inRing(lat, lng, r));
+    if (i >= 0) return (z.cities && z.cities[i]) || z.label || "";
+  }
+  return null;
+}
+
+/** A va B bir shahardami (zonalar yuklanmagan bo'lsa — cheklov yo'q). */
+export function sameCity(
+  zones: MapRestrictedZone[],
+  a: { lat: number; lng: number },
+  b: { lat: number; lng: number }
+): boolean {
+  if (!zones.length) return true;
+  return cityAt(zones, a.lat, a.lng) === cityAt(zones, b.lat, b.lng);
+}
+
 /** Ring chegarasidagi eng yaqin nuqta (lokal tekis proyeksiyada), masofa km da. */
 function nearestOnRing(lat: number, lng: number, ring: Ring) {
   const kx = Math.cos((lat * Math.PI) / 180);
@@ -84,27 +121,33 @@ const MAX_SNAP_KM = 20;
 /**
  * Nuqta qizil zonada bo'lsa — eng yaqin ruxsat etilgan nuqtani qaytaradi (chegaradan
  * ~40 m ichkarida). Ruxsat etilgan joyda bo'lsa yoki yaqin hudud yo'q bo'lsa — null.
+ *
+ * city berilsa (masalan B uchun — A ning shahri), faqat shu shahar ichiga qaytariladi va
+ * masofa cheklovi yo'q: boshqa viloyatga manzil qo'yib bo'lmaydi.
  */
 export function snapToServiceArea(
   zones: MapRestrictedZone[],
   lat: number,
-  lng: number
+  lng: number,
+  city?: string | null
 ): { lat: number; lng: number } | null {
-  if (isInServiceArea(zones, lat, lng)) return null;
+  const ok = (p: { lat: number; lng: number }) =>
+    city ? cityAt(zones, p.lat, p.lng) === city : isInServiceArea(zones, p.lat, p.lng);
+  if (!zones.length || ok({ lat, lng })) return null;
   const rings = zones.flatMap((z) => [
-    ...z.areas.filter((r) => !inRing(lat, lng, r)),
+    ...z.areas.filter((r, i) => !inRing(lat, lng, r) && (!city || (z.cities || [])[i] === city)),
     ...z.exclusions.filter((r) => inRing(lat, lng, r)),
   ]);
   const cands = rings.map((r) => nearestOnRing(lat, lng, r)).sort((a, b) => a.km - b.km);
   for (const c of cands) {
-    if (c.km > MAX_SNAP_KM) break;
+    if (!city && c.km > MAX_SNAP_KM) break;
     // Chegaradan biroz ichkariga: asl nuqtadan chegara tomon yo'nalishni davom ettiramiz
     const dLat = c.lat - lat, dLng = c.lng - lng;
     const n = Math.hypot(dLat, dLng * Math.cos((lat * Math.PI) / 180)) || 1;
     for (const m of [0.04, 0.1, 0.25]) {
       const step = m / 111.32 / n;
       const p = { lat: c.lat + dLat * step, lng: c.lng + dLng * step };
-      if (isInServiceArea(zones, p.lat, p.lng)) return p;
+      if (ok(p)) return p;
     }
   }
   return null;

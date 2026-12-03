@@ -20,6 +20,7 @@ import { useAuth } from "@/store/auth";
 import { MapWebView, type MapMarker, type MapRoute, type MapWebViewHandle } from "@/components/MapWebView";
 import { AddressInput, type AddressValue } from "@/components/AddressInput";
 import { MapPicker } from "@/components/MapPicker";
+import { DestinationEditor } from "@/components/DestinationEditor";
 import { addRecentAddress } from "@/lib/recentAddresses";
 import { AppDrawer } from "@/components/AppDrawer";
 import { MapNotifButton } from "@/components/MapNotifButton";
@@ -33,7 +34,8 @@ import { useIsPremium, canSearchToday, markSearchUsed, isFreeVisibleIndex } from
 import { PaywallSheet } from "@/components/PaywallSheet";
 import { useI18n } from "@/i18n";
 import { useGeoIntentStore } from "@/lib/geoIntent";
-import { useCoverageZones, snapToServiceArea } from "@/lib/coverageZones";
+import { useCoverageZones, snapToServiceArea, cityAt, cityAround, sameCity } from "@/lib/coverageZones";
+import { showAlert } from "@/components/ui/AppAlert";
 import { FadeIn, PulseOnChange, RateRowsSkeleton } from "@/components/ui/motion";
 import { BrandSplashOverlay } from "@/components/BrandSplash";
 
@@ -60,12 +62,22 @@ interface QuickRateItem {
   ionIcon?: keyof typeof Ionicons.glyphMap;
   /** Real narx hali kelmagan (telefon o'lchayapti) — narx o'rnida loading */
   pending?: boolean;
+  /** Brend bu yo'nalishda ishlamaydi (xizmat hududidan tashqari) */
+  unavailable?: boolean;
 }
 
 /** Real narxi telefondan olinadigan brendlar: kartadagi kod -> backend provider nomi */
 const LIVE_PROVIDER: Record<string, string> = { yandex: "yandex", wb: "wb", uklon: "uklon" };
 /** Real narx kutilayotganda serverni qayta so'rash oralig'i */
-const PENDING_POLL_MS = 3000;
+const PENDING_POLL_MS = 1500;
+
+/** Real narx shu muddatdan ortiq kelmasa — kutish to'xtatilib, borlari ko'rsatiladi */
+const LIVE_WAIT_MAX_MS = 120_000;
+
+/** Kamida bitta B (C, D...) manzil tanlanganmi */
+function hasValidDestination(list: { lat: number; lng: number }[]): boolean {
+  return list.some((d) => d.lat !== 0 && d.lng !== 0);
+}
 
 /** Narxi aniqlanmagan (null) brendlarni kartadan olib tashlaydi */
 function withPrices(items: (Omit<QuickRateItem, "price"> & { price: number | null })[]): QuickRateItem[] {
@@ -142,6 +154,11 @@ export function PassengerHome() {
   // Endi faqat serverdan kelgan real narx; kelguncha skeleton turadi.
   const [quickRates, setQuickRates] = useState<QuickRateItem[]>([]);
   const [ratesLoaded, setRatesLoaded] = useState(false);
+  // Marshrut narxlari: Yandex/WB/Uklon real narxi kutilmoqda — karta to'liq loading
+  const [waitingLive, setWaitingLive] = useState(false);
+  const liveWaitStarted = useRef<number | null>(null);
+  // Joriy yo'nalish uchun to'liq narxlar bir marta ko'rsatilganmi
+  const routeRatesShown = useRef(false);
 
   // Narx so'rovlari tartibi: eng oxirgi so'rov javobigina ekranga yoziladi,
   // eskisi bekor qilinadi (kech kelgan eski javob yangisining ustiga yozilmasin)
@@ -169,6 +186,7 @@ export function PassengerHome() {
 
   // Ilova ochilganda turgan joy aniqlanguncha loading ekrani ko'rsatiladi
   const [locating, setLocating] = useState(true);
+  const [bottomCardHeight, setBottomCardHeight] = useState(0);
 
   // GPS orqali joylashuvni aniqlash
   const locateUser = async (initial = false) => {
@@ -301,6 +319,9 @@ export function PassengerHome() {
     if (destinations.length === 1) {
       setDestinations([{ label: "", lat: 0, lng: 0 }]);
       setCalculated(false);
+      setWaitingLive(false);
+      routeRatesShown.current = false;
+      if (start) fetchQuickLocalRates(start.lat, start.lng);
       return;
     }
     const updated = destinations.filter((_, i) => i !== index);
@@ -343,6 +364,9 @@ export function PassengerHome() {
 
     // Yangi hisoblash oldingi (hisoblash yoki 15 s yangilanish) so'rovni bekor qiladi
     const { seq, signal } = beginEstimate();
+    // Yangi yo'nalish — barcha real narxlar kelguncha karta yana loading bo'ladi
+    routeRatesShown.current = false;
+    liveWaitStarted.current = null;
     setLoading(true);
     setError(null);
     try {
@@ -382,23 +406,60 @@ export function PassengerHome() {
     }
   };
 
+  // Viloyatlararo yo'nalish yo'q (WB kabi): A va B bitta shaharda bo'lishi shart
+  const cityName = (p: { lat: number; lng: number }) =>
+    cityAt(coverageZones, p.lat, p.lng) || "xizmat hududi";
+  const warnOtherCity = (a: { lat: number; lng: number }) =>
+    showAlert({
+      variant: "warning",
+      title: "Boshqa viloyat",
+      message: `Manzil faqat ${cityName(a)} ichida bo'lishi mumkin. Viloyatlararo yo'nalish mavjud emas.`,
+      buttons: [{ text: "Tushunarli" }],
+    });
+  const isValidPoint = (d: AddressValue) => d.lat !== 0 && d.lng !== 0;
+  // Shahar ichidagi qizil zonaga (masalan Chorsu bozori) tushgan manzil rad etilmaydi —
+  // zona yonidagi eng yaqin ruxsat etilgan joyga suriladi, nomi saqlanadi
+  const nudgeOutOfRedZone = (v: AddressValue): AddressValue => {
+    if (!isValidPoint(v) || cityAt(coverageZones, v.lat, v.lng)) return v;
+    const city = cityAround(coverageZones, v.lat, v.lng);
+    if (!city) return v; // shahar tashqarisi — o'zgarmaydi (keyin tekshiruv hal qiladi)
+    const fix = snapToServiceArea(coverageZones, v.lat, v.lng, city);
+    return fix ? { ...v, lat: fix.lat, lng: fix.lng } : v;
+  };
+  // B/C tanlash xaritalari uchun: A turgan shahar (pin shu shahardan chiqmaydi)
+  const destinationCityLimit =
+    activePickerIndex !== "start" && start && isValidPoint(start)
+      ? cityAt(coverageZones, start.lat, start.lng)
+      : undefined;
+
   // Modal ichida manzil tasdiqlanganda darhol narxlarni qayta hisoblash
-  const handleConfirmAddress = (selectedVal: AddressValue | null) => {
-    if (!selectedVal) {
+  const handleConfirmAddress = (picked: AddressValue | null) => {
+    if (!picked) {
       setPickerModalOpen(false);
       return;
     }
+    const selectedVal = nudgeOutOfRedZone(picked);
 
+    // A va B ikkalasi kiritilishi bilan marshrut o'zi tuziladi ("Taqqoslash" bosish shart emas)
     if (activePickerIndex === "start") {
       setStart(selectedVal);
-      if (calculated) {
+      // A boshqa viloyatga o'tdi — eski B'lar endi yaroqsiz (useEffect tozalaydi), hisoblamaymiz
+      if (destinations.some((d) => isValidPoint(d) && !sameCity(coverageZones, selectedVal, d))) {
+        setPickerModalOpen(false);
+        return;
+      }
+      if (calculated || hasValidDestination(destinations)) {
         calculateRoutePrices(tier, destinations, selectedVal);
       }
     } else {
+      if (start && isValidPoint(start) && !sameCity(coverageZones, start, selectedVal)) {
+        warnOtherCity(start);
+        return;
+      }
       const updated = [...destinations];
       updated[Number(activePickerIndex)] = selectedVal;
       setDestinations(updated);
-      if (calculated) {
+      if (hasValidDestination(updated)) {
         calculateRoutePrices(tier, updated, start);
       }
     }
@@ -411,6 +472,8 @@ export function PassengerHome() {
   const applyPickedAddress = (v: AddressValue) => {
     const cur = activePickerIndex === "start" ? start : destinations[Number(activePickerIndex)];
     if (cur && Math.abs(cur.lat - v.lat) < 1e-5 && Math.abs(cur.lng - v.lng) < 1e-5) return;
+    // B boshqa viloyatda (A qizil zonada bo'lib, pin qaytarilmagan holat) — qabul qilinmaydi
+    if (activePickerIndex !== "start" && start && isValidPoint(start) && !sameCity(coverageZones, start, v)) return;
     pickerChanged.current = true;
     if (activePickerIndex === "start") {
       setStart(v);
@@ -421,6 +484,25 @@ export function PassengerHome() {
         return next;
       });
     }
+  };
+
+  // Marshrut xaritasidagi A / B pufakchalari — Yandex kabi xaritada nuqtani o'zgartirish.
+  // "start" — A, raqam — o'sha manzil indeksi.
+  const [editTarget, setEditTarget] = useState<"start" | number | null>(null);
+  const firstDestIndex = destinations.findIndex((d) => isValidPoint(d));
+  const openPointEditor = (target: "start" | number) => {
+    if (target === "start") {
+      if (start && isValidPoint(start) && firstDestIndex >= 0) setEditTarget("start");
+    } else if (isValidPoint(destinations[target])) {
+      setEditTarget(target);
+    }
+  };
+  // Tahrirlanayotgan nuqtaning qo'zg'almas qo'shnisi (yo'l vaqti shundan hisoblanadi):
+  // A uchun — birinchi manzil, manzil uchun — undan oldingi nuqta (A yoki oldingi manzil)
+  const editAnchor = (target: "start" | number): AddressValue | null => {
+    if (target === "start") return firstDestIndex >= 0 ? destinations[firstDestIndex] : null;
+    for (let i = target - 1; i >= 0; i--) if (isValidPoint(destinations[i])) return destinations[i];
+    return start;
   };
 
   // A yoki B ikonkasi bosilganda "Lokatsiyadan tanlash" xaritasini darhol ochish
@@ -475,14 +557,36 @@ export function PassengerHome() {
     // HAR DOIM ENG ARZONIDAN ENG QIMMATIGACHA TARTIBLASH (ASCENDING ORDER)
     rawItems.sort((a, b) => a.price - b.price);
 
-    // Yandex / WB / Uklon real narxi hali kelmagan — narx o'rnida loading, ro'yxat oxirida.
-    // Server ularni o'lchab bo'lgach (keyingi so'rovda) narx shu qatorda paydo bo'ladi.
-    const pendingLive = new Set(res.pending_live || []);
-    const pendingItems: QuickRateItem[] = all
-      .filter((i) => i.price === null && pendingLive.has(LIVE_PROVIDER[i.code]))
-      .map((i) => ({ ...i, price: 0, pending: true }));
+    // Yandex / WB / Uklon real narxi hali kelmagan bo'lsa — hech bir agregator ko'rsatilmaydi,
+    // butun karta loading bo'lib turadi; hammasi kelgach BIRDANIGA chiqadi.
+    // ESKI: tayyorlari (Fasten, MyTaxi) darhol chiqib, qolganlari qatorda loading turardi.
+    const pendingLive = (res.pending_live || []).filter((p) => Object.values(LIVE_PROVIDER).includes(p));
+    if (pendingLive.length > 0) {
+      // Shu yo'nalish narxlari allaqachon ko'rsatilgan (15 s yangilanishda server qayta
+      // o'lchayapti) — karta loading'ga qaytmaydi, eski narxlar turadi
+      if (routeRatesShown.current) return;
+      if (liveWaitStarted.current === null) liveWaitStarted.current = Date.now();
+      if (Date.now() - liveWaitStarted.current < LIVE_WAIT_MAX_MS) {
+        setWaitingLive(true);
+        return;
+      }
+    }
+    // Shu yo'nalishda ishlamaydigan brend (masalan WB qizil zonada) ham ro'yxatda qoladi —
+    // narx o'rnida "Bu yerda ishlamaydi", ro'yxat oxirida
+    const unavailableBrands = (res.unavailable_services || []).map((u) => u.brand.toLowerCase());
+    const BRAND_KEY: Record<string, string> = { fasten: "fast" };
+    const unavailableItems: QuickRateItem[] = all
+      .filter(
+        (i) =>
+          i.price === null &&
+          unavailableBrands.some((b) => b.includes(BRAND_KEY[i.code] || i.code))
+      )
+      .map((i) => ({ ...i, price: 0, unavailable: true }));
 
-    setQuickRates([...rawItems, ...pendingItems]);
+    liveWaitStarted.current = null;
+    routeRatesShown.current = true;
+    setWaitingLive(false);
+    setQuickRates([...rawItems, ...unavailableItems]);
   };
 
   // Real narx kutilayotgan bo'lsa — serverni qisqa oraliqda qayta so'raymiz
@@ -601,11 +705,38 @@ export function PassengerHome() {
     return () => clearInterval(timer);
   }, []);
 
+  // A boshqa viloyatga o'tsa (xarita surildi, GPS, A qayta tanlandi) — eski shahardagi
+  // B/C manzillar yaroqsiz: tozalanadi va marshrut hisobi to'xtatiladi
+  useEffect(() => {
+    if (!start || !isValidPoint(start) || !coverageZones.length) return;
+    if (!destinations.some((d) => isValidPoint(d) && !sameCity(coverageZones, start, d))) return;
+    setDestinations([{ label: "", lat: 0, lng: 0 }]);
+    setCalculated(false);
+    setWaitingLive(false);
+    routeRatesShown.current = false;
+    fetchQuickLocalRates(start.lat, start.lng);
+    showAlert({
+      variant: "info",
+      title: "Manzil o'chirildi",
+      message: `Qayerdan (A) ${cityName(start)} ga o'zgardi. Viloyatlararo yo'nalish mavjud emas — borish manzilini shu shahar ichidan tanlang.`,
+      buttons: [{ text: "Tushunarli" }],
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [start, coverageZones]);
+
   // Telegram yoki boshqa ilovalardan (geo: yoki link) ulashilgan lokatsiya kelganda B nuqta sifatida o'rnatish
   useEffect(() => {
     if (!pendingDestination) return;
-    const { lat, lng, label } = pendingDestination;
+    const { label } = pendingDestination;
+    // Shahar ichidagi qizil zonaga tushsa — yonidagi ruxsat etilgan joyga suriladi
+    const { lat, lng } = nudgeOutOfRedZone({ label: label || "", ...pendingDestination });
     clearPendingDestination();
+
+    // Ulashilgan lokatsiya boshqa viloyatda — qabul qilinmaydi (viloyatlararo yo'nalish yo'q)
+    if (start && isValidPoint(start) && !sameCity(coverageZones, start, { lat, lng })) {
+      warnOtherCity(start);
+      return;
+    }
 
     const fallbackLabel = label || `${lat.toFixed(4)}, ${lng.toFixed(4)}`;
     const newDest: AddressValue = { label: fallbackLabel, lat, lng };
@@ -742,7 +873,9 @@ export function PassengerHome() {
   const visibleInputRowsCount = Math.min(totalInputRows, 3);
   // Manzil tanlanmaguncha tariflar qatori yashirin (faqat "Taqqoslash" tugmasi) — 56px kamroq
   const bottomCardDynamicHeight = 110 + (visibleInputRowsCount * 54) + (calculated ? 95 : -56);
-  const gpsBottomOffset = (insets.bottom || 0) + bottomCardDynamicHeight + 16;
+  const gpsBottomOffset = bottomCardHeight > 0
+    ? bottomCardHeight + 12
+    : (insets.bottom || 0) + bottomCardDynamicHeight + 16;
 
   // DYNAMIC KUN / TUN (LIGHT / DARK) THEME COLORS
   const cardBg = isDark ? "rgba(18, 22, 28, 0.96)" : "rgba(255, 255, 255, 0.96)";
@@ -764,6 +897,7 @@ export function PassengerHome() {
         markers={mapMarkers}
         routes={mapRoutes}
         restricted={coverageZones}
+        onEditPoint={calculated ? openPointEditor : undefined}
         style={StyleSheet.absoluteFillObject}
       />
 
@@ -811,17 +945,19 @@ export function PassengerHome() {
                 <Ionicons name="refresh" size={13} color="#FFCC00" />
               </Pressable>
             ) : null}
-            {loading || !ratesLoaded ? (
-              <RateRowsSkeleton rows={quickRates.length || 5} logoSize={26} />
+            {loading || !ratesLoaded || (calculated && waitingLive) ? (
+              <RateRowsSkeleton rows={5} logoSize={26} />
             ) : quickRates.length === 0 ? (
               <Text style={[styles.rateEmptyTxt, { color: textPrimary }]}>{t("passenger.noPrices")}</Text>
             ) : (
               quickRates.map((item, idx) => {
-                const locked = !item.pending && !isPremium && !isFreeVisibleIndex(idx);
+                const locked =
+                  !item.pending && !item.unavailable && !isPremium && !isFreeVisibleIndex(idx);
                 return (
                   <FadeIn key={item.code} delay={idx * 60} from="right" distance={14}>
                   <Pressable
                     style={({ pressed }) => [styles.rateRow, pressed && { opacity: 0.55 }]}
+                    disabled={item.unavailable}
                     onPress={() =>
                       locked
                         ? openPaywall(
@@ -842,7 +978,13 @@ export function PassengerHome() {
                       />
                       <Text style={[styles.serviceNameTxt, { color: textPrimary }]}>{item.name}</Text>
                     </View>
-                    {item.pending ? (
+                    {item.unavailable ? (
+                      <View style={styles.rateRightGroup}>
+                        <Text style={[styles.unavailableTxt, { color: textMuted }]} numberOfLines={1}>
+                          {t("passenger.notAvailableHere")}
+                        </Text>
+                      </View>
+                    ) : item.pending ? (
                       // Real narx telefondan kelguncha — loading
                       <View style={styles.rateRightGroup}>
                         <ActivityIndicator size="small" color="#FFCC00" />
@@ -881,7 +1023,13 @@ export function PassengerHome() {
       </Pressable>
 
       {/* 4. PASTKI YO'NALISH KIRITISH, YO'LLAR VA TARIFLAR KARTASI */}
-      <View style={[styles.bottomCardWrap, { paddingBottom: insets.bottom + 16, pointerEvents: "box-none" } as any]}>
+      <View
+        onLayout={(e) => {
+          const h = Math.round(e.nativeEvent.layout.height);
+          setBottomCardHeight((prev) => (prev === h ? prev : h));
+        }}
+        style={[styles.bottomCardWrap, { paddingBottom: insets.bottom + 16, pointerEvents: "box-none" } as any]}
+      >
         {/* Qayerdan (A) / Qayerga (B, C...) Input Card */}
         <View style={[styles.routeInputCard, { backgroundColor: cardBg, borderColor: cardBorder }]}>
           <ScrollView
@@ -890,6 +1038,7 @@ export function PassengerHome() {
             showsVerticalScrollIndicator={isScrollable}
           >
             {/* Qayerdan (Point A) */}
+            {/* Manzil qatorini (masalan "Toshkent") bosib o'zgartiriladi — Yandex kabi */}
             <Pressable
               style={styles.routeRow}
               onPress={() => {
@@ -897,16 +1046,15 @@ export function PassengerHome() {
                 setPickerModalOpen(true);
               }}
             >
-              <Pressable onPress={() => openMapPickerFor("start")} hitSlop={12} style={styles.mapIconBtn}>
+              <View style={styles.editIconBtn}>
                 <View style={styles.yellowDotCircle} />
-              </Pressable>
-              <View style={{ flex: 1, marginLeft: 14 }}>
+              </View>
+              <View style={{ flex: 1, marginLeft: 10 }}>
                 <Text style={[styles.routeLabel, { color: textMuted }]}>{t("passenger.from")} (A)</Text>
                 <Text style={[styles.routeValue, { color: textPrimary }]} numberOfLines={1}>
                   {start?.label || t("passenger.yourLocation")}
                 </Text>
               </View>
-              <Ionicons name="chevron-forward" size={18} color={textMuted} />
             </Pressable>
 
             {/* Nuqtalar Ro'yxati (B, C, D...) */}
@@ -920,22 +1068,25 @@ export function PassengerHome() {
                   <View style={[styles.verticalDashedLine, { borderColor: textMuted }]} />
 
                   <View style={styles.routeRow}>
-                    <Pressable onPress={() => openMapPickerFor(idx)} hitSlop={12} style={styles.mapIconBtn}>
-                      <Ionicons name="location-sharp" size={20} color="#FFCC00" />
-                    </Pressable>
+                    {/* Ikonka yoki manzil matni bosilsa — manzilni o'zgartirish oynasi */}
                     <Pressable
-                      style={{ flex: 1, marginLeft: 14 }}
+                      style={{ flex: 1, flexDirection: "row", alignItems: "center" }}
                       onPress={() => {
                         setActivePickerIndex(idx);
                         setPickerModalOpen(true);
                       }}
                     >
+                    <View style={styles.editIconBtn}>
+                      <Ionicons name="location-sharp" size={20} color="#FFCC00" />
+                    </View>
+                    <View style={{ flex: 1, marginLeft: 10 }}>
                       <Text style={[styles.routeLabel, { color: textMuted }]}>
                         {t("passenger.to")} ({letter})
                       </Text>
                       <Text style={styles.routeValueHighlight} numberOfLines={1}>
                         {dest.label || t("passenger.chooseDestination")}
                       </Text>
+                    </View>
                     </Pressable>
 
                     {/* FAQAT MANZIL KIRITILGANDAN KEGIN 'X' VA '+' TUGMALARI CHIQADI */}
@@ -1069,7 +1220,43 @@ export function PassengerHome() {
         iconName={activePickerIndex === "start" ? "ellipse" : "location"}
         iconColor="#FFCC00"
         showLocate={activePickerIndex === "start"}
+        restrictCity={destinationCityLimit}
       />
+
+      {/* 6a. MARSHRUT XARITASIDA B PUFAKCHASI BOSILGANDA — Yandex kabi manzilni o'zgartirish */}
+      {(() => {
+        // Nuqta viloyatlararo bo'la olmaydi: manzillar A shahrida, A esa birinchi manzil shahrida qoladi.
+        const editingStart = editTarget === "start";
+        const anchor = editTarget === null ? null : editAnchor(editTarget);
+        const cityRef = editingStart ? anchor : start;
+        const anchorCity = cityRef && isValidPoint(cityRef) ? cityAt(coverageZones, cityRef.lat, cityRef.lng) : undefined;
+        return (
+          <DestinationEditor
+            visible={editTarget !== null}
+            kind={editingStart ? "start" : "end"}
+            start={anchor}
+            initial={editingStart ? start : typeof editTarget === "number" ? destinations[editTarget] || null : null}
+            tier={tier}
+            restrictCity={anchorCity}
+            onClose={() => setEditTarget(null)}
+            onConfirm={(v) => {
+              const target = editTarget;
+              setEditTarget(null);
+              if (target === null) return;
+              addRecentAddress(v);
+              if (target === "start") {
+                setStart(v);
+                calculateRoutePrices(tier, destinations, v);
+              } else {
+                const updated = [...destinations];
+                updated[target] = v;
+                setDestinations(updated);
+                calculateRoutePrices(tier, updated, start);
+              }
+            }}
+          />
+        );
+      })()}
 
       {/* 6b. IKONKA BOSILGANDA — TO'G'RIDAN-TO'G'RI XARITADAN TANLASH */}
       <MapPicker
@@ -1082,10 +1269,13 @@ export function PassengerHome() {
         }
         initial={activePickerIndex === "start" ? start : destinations[Number(activePickerIndex)] || null}
         onPick={applyPickedAddress}
+        restrictCity={destinationCityLimit}
         onClose={() => {
           setMapPickerOpen(false);
           // Xaritada manzil o'zgargan bo'lsa — narxlar yopilganda bir marta yangilanadi
-          if (pickerChanged.current && calculated) calculateRoutePrices(tier, destinations, start);
+          if (pickerChanged.current && (calculated || hasValidDestination(destinations))) {
+            calculateRoutePrices(tier, destinations, start);
+          }
           pickerChanged.current = false;
         }}
         onConfirm={(v) => {
@@ -1110,6 +1300,9 @@ export function PassengerHome() {
 const styles = StyleSheet.create({
   container: { flex: 1 },
   mapIconBtn: { width: 24, alignItems: "center", justifyContent: "center" },
+  // Manzil qatoridagi ikonka (A nuqtasi / B pini)
+  editIconBtn: { width: 28, alignItems: "center", justifyContent: "center" },
+  unavailableTxt: { fontSize: 12, fontWeight: "700" },
 
   /* Header */
   topHeader: {
@@ -1283,7 +1476,7 @@ const styles = StyleSheet.create({
     width: 1,
     borderLeftWidth: 1.5,
     borderStyle: "dashed",
-    marginLeft: 9,
+    marginLeft: 13,
     marginVertical: 2,
   },
   routeLabel: {

@@ -33,6 +33,8 @@ export interface MapRestrictedZone {
   label?: string;
   /** Xizmat hududi — qizil qatlamdagi "teshiklar", [lat, lng] */
   areas: [number, number][][];
+  /** Har bir area qaysi shaharga tegishli (areas tartibida) — marshrut bitta shahar ichida */
+  cities?: string[];
   /** Hudud ichidagi ishlamaydigan zonalar — qizil bo'lib chiziladi */
   exclusions: [number, number][][];
   /** Qizil zona chiziladigan davlat chegarasi (O'zbekiston); birinchisi — asosiy hudud */
@@ -42,6 +44,8 @@ export interface MapRestrictedZone {
 export interface MapWebViewHandle {
   /** Xaritani berilgan koordinataga markazlash */
   recenter: (lat: number, lng: number, zoom?: number) => void;
+  /** Oldindan ko'rish marshruti (kulrang chiziq) — xaritani qayta yuklamasdan; null — o'chirish */
+  setPreviewRoute: (coords: [number, number][] | null) => void;
 }
 
 interface Props {
@@ -57,6 +61,13 @@ interface Props {
   onCenterChange?: (lat: number, lng: number) => void;
   onRoutePress?: (id: number) => void;
   onZonePress?: (id: number) => void;
+  /** picker: markaziy pinni ilova o'zi chizadi (xaritaning pini yashiriladi, markaz baribir uzatiladi) */
+  hideCenterPin?: boolean;
+  /** picker: xarita surila boshlaganda (pinni ko'tarish uchun) */
+  onMoveStart?: () => void;
+  /** route: A va oxirgi manzil (B) ustida "O'zgartirish" pufakchasi — xarita yaqinlashtirilganda chiqadi */
+  /** "start" — A; raqam — manzil indeksi (B = 0, C = 1, ...) */
+  onEditPoint?: (target: "start" | number) => void;
   style?: StyleProp<ViewStyle>;
 }
 
@@ -78,8 +89,12 @@ function buildHtml(props: Props): string {
 
   // Markaziy statik pin — picker rejimida yo'l chizig'i bo'lmaganda ko'rinadi. Boshlanish (A)
   // markeri bo'lsa dublikat bo'lmasligi uchun ko'rsatilmaydi; boshqa markerlar (B, C) xalaqit bermaydi.
-  const showCenterPin =
-    mode === "picker" && routes.length === 0 && !markers.some((m) => m.type === "start");
+  // hideCenterPin — pinni ilova chizadi: markerlar (A) bo'lsa ham markaz uzatiladi
+  const emitCenter =
+    mode === "picker" && routes.length === 0 &&
+    (!!props.hideCenterPin || !markers.some((m) => m.type === "start"));
+  const showCenterPin = emitCenter && !props.hideCenterPin;
+  const editable = mode === "route" && !!props.onEditPoint;
 
   const pinHtml = showCenterPin
     ? `<div id="pin">
@@ -131,6 +146,26 @@ function buildHtml(props: Props): string {
     text-shadow: 0 1px 3px ${isDark ? "rgba(0,0,0,.9)" : "rgba(255,255,255,.9)"};
   }
   .tn-zone-label::before { display: none; }
+  /* B ustidagi "Manzil ›  O'zgartirish uchun bosing" pufakchasi (Yandex uslubi) */
+  .tn-edit {
+    position: absolute; left: 0; top: 0; width: max-content;
+    display: flex; align-items: center; gap: 8px; white-space: nowrap;
+    padding: 7px 12px 7px 7px; border-radius: 16px;
+    background: ${isDark ? "#14181E" : "#FFFFFF"};
+    box-shadow: 0 4px 14px rgba(0,0,0,.28);
+    font-family: system-ui, Arial; transform: translate(-50%, -100%);
+  }
+  .tn-edit:after {
+    content: ''; position: absolute; left: 50%; bottom: -6px; margin-left: -6px;
+    border: 6px solid transparent; border-bottom: 0;
+    border-top-color: ${isDark ? "#14181E" : "#FFFFFF"};
+  }
+  .tn-edit-ic {
+    width: 30px; height: 30px; border-radius: 10px; background: #FFCC00;
+    display: flex; align-items: center; justify-content: center; font-size: 16px;
+  }
+  .tn-edit-t { font-size: 14px; font-weight: 800; color: ${isDark ? "#F3F5F7" : "#0F1216"}; }
+  .tn-edit-s { font-size: 12px; color: ${isDark ? "#94A2B0" : "#5C6772"}; }
 </style>
 </head>
 <body>
@@ -144,6 +179,11 @@ ${pinHtml}
 
   var MODE = '${mode}';
   var SHOW_PIN = ${showCenterPin ? "true" : "false"};
+  var EMIT = ${emitCenter ? "true" : "false"};
+  var EDITABLE = ${editable ? "true" : "false"};
+  // Pufakchalar faqat shu zoomdan yaqinda ko'rinadi (Yandex kabi — uzoqdan xalaqit bermaydi)
+  var EDIT_ZOOM = 13;
+  var editBubbles = [];
   var markers = ${markersJson};
   var routes = ${routesJson};
   var zones = ${zonesJson};
@@ -212,14 +252,49 @@ ${pinHtml}
       var letter = m.label || String.fromCharCode(65 + idx);
       L.marker([m.lat, m.lng], { icon: makePin(fill, letter) }).addTo(map);
       routeBounds.push([m.lat, m.lng]);
+      // Har bir nuqta (A, B, C...) ustida "Qayerdan › / Manzil ›  O'zgartirish" — bosilsa tahrirlash.
+      // Manzil indeksi harfdan olinadi: B -> 0, C -> 1 ...
+      if (EDITABLE && (m.type === 'start' || m.type === 'stop' || m.type === 'end')) {
+        var isStart = m.type === 'start';
+        var target = isStart ? 'start' : (String(m.label || '').charCodeAt(0) - 66);
+        var bubble = L.marker([m.lat, m.lng], {
+          zIndexOffset: 2000,
+          icon: L.divIcon({ className: '', iconSize: [0, 0], iconAnchor: [0, 56],
+            html: '<div class="tn-edit"><div class="tn-edit-ic">' + (isStart ? '🚕' : (m.type === 'end' ? '🏁' : '📍')) + '</div><div>'
+              + '<div class="tn-edit-t">' + (isStart ? 'Qayerdan ›' : 'Manzil ' + m.label + ' ›') + '</div>'
+              + '<div class="tn-edit-s">O\\'zgartirish</div></div></div>' })
+        });
+        bubble.on('click', (function(t){ return function(){ post({ type: 'editPoint', target: t }); }; })(target));
+        editBubbles.push(bubble);
+      }
     });
   }
 
+  function syncEditBubbles(){
+    var show = map.getZoom() >= EDIT_ZOOM;
+    editBubbles.forEach(function(b){
+      if (show && !map.hasLayer(b)) b.addTo(map);
+      else if (!show && map.hasLayer(b)) map.removeLayer(b);
+    });
+  }
+  if (editBubbles.length) map.on('zoomend', syncEditBubbles);
+
+  // 2b. Oldindan ko'rish marshruti (manzil tahrirlanayotganda) — RN dan inject qilinadi
+  var previewLine = null;
+  window.setPreview = function(coords){
+    if (previewLine) { map.removeLayer(previewLine); previewLine = null; }
+    if (coords && coords.length > 1) {
+      previewLine = L.polyline(coords, { color: DARK ? '#9AA4B2' : '#7C8491', weight: 5,
+        opacity: 0.9, lineCap: 'round', lineJoin: 'round', interactive: false }).addTo(map);
+    }
+  };
+
   // 3. Marshrut chizilgan bo'lsa xaritani barcha nuqtalarga moslab joylash
-  //    (markaziy pin turganda emas — aks holda A nuqta o'zi siljib ketadi)
-  if (routeBounds.length > 1 && !SHOW_PIN) {
+  //    (markaz uzatilayotganda emas — aks holda A/B nuqta o'zi siljib ketadi)
+  if (routeBounds.length > 1 && !EMIT) {
     try { map.fitBounds(routeBounds, { padding: [60, 60], maxZoom: 16 }); } catch(e){}
   }
+  if (editBubbles.length) syncEditBubbles();
 
   if (MODE === 'zones') {
     var zbounds = [];
@@ -262,7 +337,9 @@ ${pinHtml}
     }
   }
 
-  if (MODE === 'picker' && SHOW_PIN) {
+  if (MODE === 'picker' && EMIT) {
+    // Surish boshlandi — RN tomonda pin ko'tariladi, narx pufakchasi yuklanish holatiga o'tadi
+    map.on('movestart', function(){ post({ type: 'movestart' }); });
     var lastLat = null, lastLng = null, emitTimer = null;
     var emit = function(){
       var ctr = map.getCenter();
@@ -303,6 +380,8 @@ export const MapWebView = forwardRef<MapWebViewHandle, Props>(function MapWebVie
       JSON.stringify(props.zones),
       JSON.stringify(props.restricted),
       JSON.stringify(props.userLoc),
+      !!props.hideCenterPin,
+      !!props.onEditPoint,
     ]
   );
 
@@ -310,6 +389,11 @@ export const MapWebView = forwardRef<MapWebViewHandle, Props>(function MapWebVie
     recenter: (lat, lng, zoom) => {
       webRef.current?.injectJavaScript(
         `window.recenter && window.recenter(${lat}, ${lng}, ${zoom ?? "undefined"}); true;`
+      );
+    },
+    setPreviewRoute: (coords) => {
+      webRef.current?.injectJavaScript(
+        `window.setPreview && window.setPreview(${JSON.stringify(coords)}); true;`
       );
     },
   }));
@@ -333,6 +417,11 @@ export const MapWebView = forwardRef<MapWebViewHandle, Props>(function MapWebVie
             props.onRoutePress(msg.id);
           } else if (msg.type === "zone" && props.onZonePress) {
             props.onZonePress(msg.id);
+          } else if (msg.type === "movestart" && props.onMoveStart) {
+            props.onMoveStart();
+          } else if (msg.type === "editPoint" && props.onEditPoint) {
+            if (msg.target === "start") props.onEditPoint("start");
+            else if (typeof msg.target === "number" && msg.target >= 0) props.onEditPoint(msg.target);
           }
         } catch {
           /* ignore */

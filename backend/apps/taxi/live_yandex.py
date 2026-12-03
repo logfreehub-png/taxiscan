@@ -56,6 +56,11 @@ PROVIDERS = {
     "uklon": {"prefix": "uklon__", "tiers": UKLON_TIER_BY_CODE, "names": {}},
 }
 
+# Oraliq to'xtashli marshrutni (A → B → C) telefonga yubora oladigan providerlar.
+# WB deeplinki `dst1=lat,lon&dst2=...` ni qabul qiladi; Yandex'da deeplink A→B,
+# qolgan nuqtalar ilovadagi «Add stop» orqali qo'shiladi. Uklon manzilni qo'lda yozadi.
+STOPS_PROVIDERS = {"wb", "yandex"}
+
 
 def is_enabled(provider: str = "yandex") -> bool:
     return bool(settings.YANDEX_LIVE_URL and settings.YANDEX_LIVE_KEY
@@ -74,7 +79,8 @@ def is_yandex_service(service) -> bool:
     return service.code.startswith(YANDEX_CODE_PREFIX)
 
 
-def fetch_quote(start_lat, start_lng, end_lat, end_lng, provider="yandex") -> dict | None:
+def fetch_quote(start_lat, start_lng, end_lat, end_lng, provider="yandex",
+                stops=None) -> dict | None:
     """Servisdan real narx. Xatoda None (sababi logga yoziladi)."""
     if not is_enabled(provider):
         return None
@@ -85,6 +91,8 @@ def fetch_quote(start_lat, start_lng, end_lat, end_lng, provider="yandex") -> di
                 "provider": provider,
                 "start_lat": start_lat, "start_lng": start_lng,
                 "end_lat": end_lat, "end_lng": end_lng,
+                # Oraliq to'xtashlar (A -> B -> C): [[lat, lng], ...]
+                **({"stops": [list(p) for p in stops]} if stops else {}),
             },
             headers={"X-Api-Key": settings.YANDEX_LIVE_KEY},
             # Telefon bitta: WB so'rovi Yandex tugashini navbatda kutadi
@@ -99,11 +107,16 @@ def fetch_quote(start_lat, start_lng, end_lat, end_lng, provider="yandex") -> di
         logger.warning("Live %s xato %s: %s %s", provider, resp.status_code,
                        data.get("error"), data.get("message"))
         return None
+    if stops and len(data.get("stops") or []) != len(stops):
+        # Eski probe servisi `stops` ni e'tiborsiz qoldirib A→C narxini qaytaradi —
+        # bunday javob to'xtashli marshrut narxi sifatida ishlatilmaydi
+        logger.warning("Live %s servisi oraliq to'xtashlarni qaytarmadi (eski versiya?)", provider)
+        return None
     return data
 
 
 def get_quote(searcher_key, start_lat, start_lng, end_lat, end_lng,
-              provider="yandex") -> dict | None:
+              provider="yandex", stops=None) -> dict | None:
     """Telefonga bitta qidiruv uchun BIR MARTA murojaat qiladi.
 
     Mobil ilova har 15 soniyada /taxi/estimate/ ni qayta yuboradi. Shu
@@ -114,23 +127,27 @@ def get_quote(searcher_key, start_lat, start_lng, end_lat, end_lng,
     """
     if not is_enabled(provider):
         return None
-    key = _quote_key(searcher_key, start_lat, start_lng, end_lat, end_lng, provider)
+    key = _quote_key(searcher_key, start_lat, start_lng, end_lat, end_lng, provider, stops)
     hit = cache.get(key)
     if hit == "fail":
         return None
     if hit:
         return hit  # ML arxiviga probed_at bo'yicha bir marta yoziladi
-    return _fetch_and_cache(key, start_lat, start_lng, end_lat, end_lng, provider)
+    return _fetch_and_cache(key, start_lat, start_lng, end_lat, end_lng, provider, stops)
 
 
-def _quote_key(searcher_key, start_lat, start_lng, end_lat, end_lng, provider) -> str:
-    route = ",".join(f"{x:.4f}" for x in (start_lat, start_lng, end_lat, end_lng))
+def _quote_key(searcher_key, start_lat, start_lng, end_lat, end_lng, provider,
+               stops=None) -> str:
+    pts = [start_lat, start_lng, end_lat, end_lng]
+    for lat, lng in (stops or []):
+        pts += [lat, lng]
+    route = ",".join(f"{x:.4f}" for x in pts)
     return "ylive:" + hashlib.sha1(
         f"{provider}|{searcher_key or ''}|{route}".encode()).hexdigest()
 
 
-def _fetch_and_cache(key, start_lat, start_lng, end_lat, end_lng, provider):
-    quote = fetch_quote(start_lat, start_lng, end_lat, end_lng, provider)
+def _fetch_and_cache(key, start_lat, start_lng, end_lat, end_lng, provider, stops=None):
+    quote = fetch_quote(start_lat, start_lng, end_lat, end_lng, provider, stops)
     if quote:
         cache.set(key, quote, settings.YANDEX_LIVE_REUSE_SECONDS)
     else:
@@ -144,9 +161,9 @@ def _fetch_and_cache(key, start_lat, start_lng, end_lat, end_lng, provider):
 _bg_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="live-quote")
 
 
-def _bg_fetch(key, start_lat, start_lng, end_lat, end_lng, provider):
+def _bg_fetch(key, start_lat, start_lng, end_lat, end_lng, provider, stops=None):
     try:
-        _fetch_and_cache(key, start_lat, start_lng, end_lat, end_lng, provider)
+        _fetch_and_cache(key, start_lat, start_lng, end_lat, end_lng, provider, stops)
     except Exception:
         logger.exception("Live %s fon so'rovi yiqildi", provider)
         cache.set(key, "fail", settings.YANDEX_LIVE_FAIL_SECONDS)
@@ -155,7 +172,7 @@ def _bg_fetch(key, start_lat, start_lng, end_lat, end_lng, provider):
 
 
 def peek_or_start(searcher_key, start_lat, start_lng, end_lat, end_lng,
-                  provider="yandex") -> tuple[dict | None, str]:
+                  provider="yandex", stops=None) -> tuple[dict | None, str]:
     """Kutmasdan: tayyor real narx bo'lsa qaytaradi, bo'lmasa fonda so'rovni boshlaydi.
 
     Holat: "ready" (narx bor), "pending" (telefon hozir o'lchayapti),
@@ -165,7 +182,7 @@ def peek_or_start(searcher_key, start_lat, start_lng, end_lat, end_lng,
     """
     if not is_enabled(provider):
         return None, "disabled"
-    key = _quote_key(searcher_key, start_lat, start_lng, end_lat, end_lng, provider)
+    key = _quote_key(searcher_key, start_lat, start_lng, end_lat, end_lng, provider, stops)
     hit = cache.get(key)
     if hit == "fail":
         return None, "failed"
@@ -174,7 +191,7 @@ def peek_or_start(searcher_key, start_lat, start_lng, end_lat, end_lng,
     http_timeout = (settings.UKLON_LIVE_HTTP_TIMEOUT if provider == "uklon"
                     else settings.YANDEX_LIVE_HTTP_TIMEOUT)
     if cache.add(key + ":run", 1, int(http_timeout) + 30):
-        _bg_pool.submit(_bg_fetch, key, start_lat, start_lng, end_lat, end_lng, provider)
+        _bg_pool.submit(_bg_fetch, key, start_lat, start_lng, end_lat, end_lng, provider, stops)
     return None, "pending"
 
 

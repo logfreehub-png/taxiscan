@@ -24,6 +24,7 @@ export function MapPicker({
   initial,
   onConfirm,
   onPick,
+  restrictCity,
   onClose,
 }: {
   visible: boolean;
@@ -32,6 +33,12 @@ export function MapPicker({
   onConfirm: (v: AddressValue) => void;
   /** Xarita to'xtab, manzil aniqlanishi bilan (tasdiqsiz) chaqiriladi */
   onPick?: (v: AddressValue) => void;
+  /**
+   * B (borish) uchun: A turgan shahar — pin shu shahardan chiqsa chegarasiga qaytariladi
+   * (viloyatlararo manzil yo'q). null — A hech qaysi shaharda emas, qaytarilmaydi.
+   * Berilmasa (A uchun) — eng yaqin xizmat hududiga qaytariladi.
+   */
+  restrictCity?: string | null;
   onClose: () => void;
 }) {
   const { colors, isDark } = useTheme();
@@ -56,7 +63,7 @@ export function MapPicker({
   // Xarita to'xtaganda — markazni reverse-geocode qilamiz (debounce)
   const handleCenter = (lat: number, lng: number) => {
     // Qizil zonaga tushsa — eng yaqin ishlaydigan joyga qaytaramiz (keyin qayta chaqiriladi)
-    const fix = snapToServiceArea(coverageZones, lat, lng);
+    const fix = restrictCity === null ? null : snapToServiceArea(coverageZones, lat, lng, restrictCity);
     if (fix) {
       mapRef.current?.recenter(fix.lat, fix.lng);
       return;

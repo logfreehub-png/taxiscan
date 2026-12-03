@@ -25,6 +25,7 @@
     },
     "android": {
       "package": "uz.taxiscan.app",
+      "versionCode": 3,
       "permissions": [
         "ACCESS_FINE_LOCATION",
         "ACCESS_COARSE_LOCATION"
