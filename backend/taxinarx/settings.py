@@ -35,7 +35,18 @@ SECRET_KEY = os.environ.get(
 
 DEBUG = os.environ.get("DJANGO_DEBUG", "True").lower() == "true"
 
-ALLOWED_HOSTS = ["*"]
+# Tasdiqlash kodlarini API javobida qaytarish — FAQAT lokal sinov uchun.
+# Avval DEBUG'ga bog'langan edi: prod'da DJANGO_DEBUG qo'yilmasa kodlar ochiq ketardi.
+# Endi alohida yoqiladi (backend/.env: EXPOSE_DEBUG_CODES=True) va DEBUG o'chiq bo'lsa ishlamaydi.
+EXPOSE_DEBUG_CODES = DEBUG and os.environ.get("EXPOSE_DEBUG_CODES", "False").lower() == "true"
+
+if not DEBUG and SECRET_KEY.startswith("django-insecure-"):
+    import warnings
+    warnings.warn("DJANGO_SECRET_KEY o'rnatilmagan — prod'da standart (ochiq) kalit ishlatilmoqda!")
+
+ALLOWED_HOSTS = [
+    h.strip() for h in os.environ.get("DJANGO_ALLOWED_HOSTS", "*").split(",") if h.strip()
+]
 
 # Email — dev'da konsolga chiqaradi; prod'da SMTP sozlamalarini env orqali bering
 EMAIL_BACKEND = os.environ.get(
@@ -158,6 +169,18 @@ REST_FRAMEWORK = {
     "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
     "DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
     "PAGE_SIZE": 20,
+    # Faqat `throttle_scope` belgilangan auth endpointlarga (login, kod, ro'yxat, o'chirish).
+    # IP bo'yicha; mobil operatorlarda ko'p odam bitta IP'da bo'lgani uchun yumshoq.
+    # Asosiy himoya — views.py'dagi telefon bo'yicha noto'g'ri urinishlar hisoblagichi.
+    "DEFAULT_THROTTLE_CLASSES": (
+        "rest_framework.throttling.ScopedRateThrottle",
+    ),
+    "DEFAULT_THROTTLE_RATES": {
+        "auth": "30/min",
+        "code_send": "10/min",
+        "code_check": "30/min",
+        "register": "10/min",
+    },
 }
 
 SIMPLE_JWT = {
@@ -231,16 +254,14 @@ YANDEX_LIVE_WAIT = float(os.environ.get("YANDEX_LIVE_WAIT", "55"))
 # Probe servisiga HTTP so'rov chegarasi (telefon navbati + probe, ~45 + 30 s)
 YANDEX_LIVE_HTTP_TIMEOUT = float(os.environ.get("YANDEX_LIVE_HTTP_TIMEOUT", "80"))
 # Qaysi brendlar real narxi telefondan olinadi (probe servisidagi provider nomlari).
-# Uklon pickup'ni telefon GPS'idan oladi — probe test GPS beradi (har doim ham
-# ishlamaydi), shuning uchun Uklon YANDEX_LIVE_STRICT da emas.
 YANDEX_LIVE_PROVIDERS = [
     p.strip() for p in os.environ.get("YANDEX_LIVE_PROVIDERS", "yandex,wb,uklon").split(",")
     if p.strip()
 ]
-# Shu brendlar FAQAT real narx bilan chiqadi (formula yo'q, javob ularni kutadi).
-# Qolgan live brendlar (Uklon) — real narx tayyor bo'lsa, aks holda formula.
+# Shu brendlar FAQAT real narx bilan chiqadi (formula yo'q). Mobil ilova (progressive)
+# real narx kelguncha loading ko'rsatadi; eski mijozlar uchun javob ularni kutadi.
 YANDEX_LIVE_STRICT = [
-    p.strip() for p in os.environ.get("YANDEX_LIVE_STRICT", "yandex,wb").split(",") if p.strip()
+    p.strip() for p in os.environ.get("YANDEX_LIVE_STRICT", "yandex,wb,uklon").split(",") if p.strip()
 ]
 # Uklon navbatda Yandex + WB dan keyin turadi va test GPS bilan ~30-70 s oladi
 UKLON_LIVE_HTTP_TIMEOUT = float(os.environ.get("UKLON_LIVE_HTTP_TIMEOUT", "180"))

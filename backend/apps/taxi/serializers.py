@@ -42,6 +42,9 @@ class EstimateRequestSerializer(serializers.Serializer):
     end_address = serializers.CharField(required=False, allow_blank=True, max_length=255)
     # Oraliq to'xtashlar (A → B → C ...) — ixtiyoriy, ko'pi bilan 3 ta
     stops = StopSerializer(many=True, required=False, default=list)
+    # true — real narxlar (Yandex/WB/Uklon telefoni) kutilmaydi: javob darhol qaytadi,
+    # kelmaganlari `pending_live` da bo'ladi va mijoz qayta so'raydi
+    progressive = serializers.BooleanField(required=False, default=False)
 
     def validate_stops(self, value):
         if len(value) > 3:

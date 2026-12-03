@@ -53,10 +53,55 @@ interface Options {
   body?: any;
   auth?: boolean;
   headers?: Record<string, string>;
+  /** So'rov shu vaqtdan oshsa bekor qilinadi (ms). Standart — 30 s. */
+  timeoutMs?: number;
+  /** Tashqaridan bekor qilish (masalan, eskirgan narx so'rovi). */
+  signal?: AbortSignal;
+}
+
+/** Standart so'rov muddati — avval cheksiz edi (server javob bermasa ekran abadiy "yuklanmoqda"). */
+export const DEFAULT_TIMEOUT_MS = 30_000;
+
+/** So'rov bekor qilinganmi (timeout emas, chaqiruvchining o'zi bekor qilgan). */
+export function isAbortError(e: any): boolean {
+  return e instanceof ApiError && e.status === -1;
+}
+
+/** fetch + timeout + tashqi bekor qilish. */
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  signal?: AbortSignal
+): Promise<Response> {
+  const ctrl = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    ctrl.abort();
+  }, timeoutMs);
+  const onAbort = () => ctrl.abort();
+  if (signal) {
+    if (signal.aborted) ctrl.abort();
+    else signal.addEventListener("abort", onAbort);
+  }
+  try {
+    return await fetch(url, { ...init, signal: ctrl.signal });
+  } catch {
+    if (timedOut) {
+      throw new ApiError(0, { detail: "Server javob bermadi. Qaytadan urinib ko'ring." });
+    }
+    if (signal?.aborted) throw new ApiError(-1, { detail: "Bekor qilindi" });
+    // Tarmoq xatosi (backend o'chiq yoki IP noto'g'ri)
+    throw new ApiError(0, { detail: "Serverga ulanib bo'lmadi. Internetni tekshiring." });
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+  }
 }
 
 export async function api<T = any>(path: string, options: Options = {}): Promise<T> {
-  const { auth = true, headers = {}, method = "GET", body } = options;
+  const { auth = true, headers = {}, method = "GET", body, timeoutMs = DEFAULT_TIMEOUT_MS, signal } = options;
 
   const finalHeaders: Record<string, string> = {
     "Content-Type": "application/json",
@@ -70,17 +115,16 @@ export async function api<T = any>(path: string, options: Options = {}): Promise
 
   const url = path.startsWith("http") ? path : `${API_URL}${path}`;
 
-  let res: Response;
-  try {
-    res = await fetch(url, {
+  const res = await fetchWithTimeout(
+    url,
+    {
       method,
       headers: finalHeaders,
       body: body != null ? JSON.stringify(body) : undefined,
-    });
-  } catch (e: any) {
-    // Tarmoq xatosi (backend o'chiq yoki IP noto'g'ri)
-    throw new ApiError(0, { detail: "Serverga ulanib bo'lmadi. Backend ishga tushganini tekshiring." });
-  }
+    },
+    timeoutMs,
+    signal
+  );
 
   let data: any = null;
   const text = await res.text();
@@ -122,12 +166,8 @@ export async function apiUpload<T = any>(
   const headers: Record<string, string> = {};
   if (token) headers.Authorization = `Bearer ${token}`;
 
-  let res: Response;
-  try {
-    res = await fetch(url, { method, headers, body: form });
-  } catch {
-    throw new ApiError(0, { detail: "Serverga ulanib bo'lmadi." });
-  }
+  // Rasm yuklash sekin tarmoqda uzoqroq davom etishi mumkin
+  const res = await fetchWithTimeout(url, { method, headers, body: form }, 60_000);
 
   let data: any = null;
   const text = await res.text();

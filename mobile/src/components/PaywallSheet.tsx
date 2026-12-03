@@ -1,5 +1,6 @@
 import React from "react";
-import { View, Text, StyleSheet, Pressable, Modal } from "react-native";
+import { View, Text, StyleSheet, Pressable } from "react-native";
+import { AnimatedModal } from "@/components/ui/motion";
 import { Ionicons } from "@expo/vector-icons";
 import { useRouter } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -38,8 +39,7 @@ export function PaywallSheet({
   };
 
   return (
-    <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
-      <View style={styles.overlay}>
+    <AnimatedModal visible={visible} variant="sheet" onRequestClose={onClose} onBackdropPress={onClose}>
         <View style={[styles.sheet, { backgroundColor: colors.card, paddingBottom: insets.bottom + 20 }]}>
           <View style={styles.grip} />
 
@@ -70,13 +70,11 @@ export function PaywallSheet({
             <Text style={[styles.laterTxt, { color: colors.inkMuted }]}>Keyinroq</Text>
           </Pressable>
         </View>
-      </View>
-    </Modal>
+    </AnimatedModal>
   );
 }
 
 const styles = StyleSheet.create({
-  overlay: { flex: 1, backgroundColor: "rgba(0,0,0,0.6)", justifyContent: "flex-end" },
   sheet: {
     borderTopLeftRadius: 26,
     borderTopRightRadius: 26,

@@ -20,6 +20,7 @@ import { useTheme, radius } from "@/theme";
 import { shadow } from "@/theme/shadow";
 import { useI18n } from "@/i18n";
 import { apiGet, apiPost } from "@/lib/api/client";
+import { AnimatedModal } from "@/components/ui/motion";
 
 interface Props {
   visible: boolean;
@@ -180,9 +181,13 @@ export function PhoneVerificationModal({
   };
 
   return (
-    <Modal visible={visible} animationType="slide" transparent onRequestClose={onClose}>
-      <View style={styles.backdrop}>
-        <Pressable style={StyleSheet.absoluteFill} onPress={Keyboard.dismiss} />
+    <AnimatedModal
+      visible={visible}
+      variant="sheet"
+      backdropColor="rgba(0,0,0,0.55)"
+      onRequestClose={onClose}
+      onBackdropPress={Keyboard.dismiss}
+    >
         <KeyboardAvoidingView
           behavior={Platform.OS === "ios" ? "padding" : undefined}
           style={styles.keyboardWrap}
@@ -345,17 +350,11 @@ export function PhoneVerificationModal({
               )}
             </View>
           </KeyboardAvoidingView>
-        </View>
-    </Modal>
+    </AnimatedModal>
   );
 }
 
 const styles = StyleSheet.create({
-  backdrop: {
-    flex: 1,
-    backgroundColor: "rgba(0,0,0,0.55)",
-    justifyContent: "flex-end",
-  },
   keyboardWrap: {
     width: "100%",
   },

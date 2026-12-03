@@ -2,6 +2,8 @@ from rest_framework import generics, viewsets, permissions, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from django.db import IntegrityError, transaction as db_transaction
+from django.db.models import F
 from django.utils import timezone
 from datetime import timedelta
 import uuid
@@ -77,16 +79,9 @@ class AddCardView(APIView):
         request.user.card_last4 = last4
         request.user.save(update_fields=["has_card", "card_last4"])
 
-        # 1$ test tranzaksiya — olishga urinilgan, lekin yechilmagan
-        Transaction.objects.create(
-            user=request.user,
-            amount_usd=1.00,
-            amount_uzs=12500,
-            status=TransactionStatus.SUCCESS,
-            card_last4=last4,
-            description="Karta tekshiruvi (1$ ushlab qaytarildi)",
-            external_id=f"txn_{uuid.uuid4().hex[:16]}",
-        )
+        # ESKI: bu yerda haqiqiy to'lovsiz "1$ SUCCESS" tranzaksiya yozilardi — u to'lovlar
+        # tarixi va daromad statistikasida soxta yozuv bo'lib chiqardi. Karta tekshiruvi
+        # haqiqiy provayder (Payme cards API) ulanmaguncha tranzaksiya yaratilmaydi.
 
         return Response(CardSerializer(card).data, status=status.HTTP_201_CREATED)
 
@@ -115,17 +110,17 @@ class PaymeCheckoutView(APIView):
 
         # Agar 100% chegirma bo'lsa yoki to'lov summasi 0 bo'lsa — to'lovsiz darhol obunani faollashtiramiz!
         if disc >= 100:
-            sub.extend(days=period_days)
-            sub.discount_percent = 0
-            sub.save(update_fields=["discount_percent"])
-            txn = Transaction.objects.create(
-                user=request.user,
-                subscription=sub,
-                amount_usd=0,
-                amount_uzs=0,
-                status=TransactionStatus.SUCCESS,
-                description=f"Obuna 100% chegirma bilan faollashtirildi ({period_days} kun)",
-            )
+            with db_transaction.atomic():
+                # Qulf ostida qayta o'qiymiz: ikki marta bosilsa chegirma bir marta ishlatilsin
+                sub = Subscription.objects.select_for_update().get(pk=sub.pk)
+                if (sub.discount_percent or 0) < 100:
+                    return Response(
+                        {"detail": "Chegirma allaqachon ishlatilgan."},
+                        status=status.HTTP_409_CONFLICT,
+                    )
+                sub.discount_percent = 0
+                sub.extend(days=period_days)  # extend() o'zi save() qiladi
+                txn = self._free_txn(request, sub, period_days)
             return Response({
                 "order_id": txn.id,
                 "amount_uzs": 0,
@@ -134,6 +129,21 @@ class PaymeCheckoutView(APIView):
                 "detail": f"Obuna 100% chegirma bilan avtomatik faollashtirildi!",
             })
 
+        return self._paid_checkout(request, sub, base_uzs, disc)
+
+    @staticmethod
+    def _free_txn(request, sub, period_days):
+        return Transaction.objects.create(
+            user=request.user,
+            subscription=sub,
+            amount_usd=0,
+            amount_uzs=0,
+            status=TransactionStatus.SUCCESS,
+            description=f"Obuna 100% chegirma bilan faollashtirildi ({period_days} kun)",
+        )
+
+    @staticmethod
+    def _paid_checkout(request, sub, base_uzs, disc):
         amount_uzs = max(1, int(base_uzs * (100 - disc) / 100))
         desc = "TaxiNarx oylik obuna" + (f" ({disc}% promo chegirma)" if disc else "")
 
@@ -246,19 +256,33 @@ class RedeemPromoView(APIView):
         code = (request.data.get("code") or "").strip().upper()
         if not code:
             return Response({"detail": "Promo-kodni kiriting."}, status=status.HTTP_400_BAD_REQUEST)
-        try:
-            promo = PromoCode.objects.get(code=code)
-        except PromoCode.DoesNotExist:
+        if not PromoCode.objects.filter(code=code).exists():
             return Response({"detail": "Bunday promo-kod topilmadi."}, status=status.HTTP_404_NOT_FOUND)
+
+        # Hammasi bitta tranzaksiyada va qulf ostida: tugmani ikki marta bosish
+        # (yoki parallel so'rov) kunlarni ikki marta qo'shmasin / limitdan oshmasin.
+        try:
+            with db_transaction.atomic():
+                return self._redeem(request, code)
+        except IntegrityError:
+            # unique(user, promo) — parallel so'rov allaqachon ishlatib bo'ldi
+            return Response(
+                {"detail": "Siz bu kodni allaqachon ishlatgansiz."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+    def _redeem(self, request, code):
+        promo = PromoCode.objects.select_for_update().get(code=code)
 
         ok, reason = promo.check_usable(request.user)
         if not ok:
             return Response({"detail": reason}, status=status.HTTP_400_BAD_REQUEST)
 
-        sub, _ = Subscription.objects.get_or_create(
+        Subscription.objects.get_or_create(
             user=request.user,
             defaults={"expires_at": timezone.now() + timedelta(days=free_trial_days())},
         )
+        sub = Subscription.objects.select_for_update().get(user=request.user)
 
         from django.conf import settings as dj_settings
         period_days = int(dj_settings.TAXINARX.get("SUBSCRIPTION_PERIOD_DAYS", 30))
@@ -308,8 +332,7 @@ class RedeemPromoView(APIView):
             free_days_granted=granted_days,
             discount_percent_granted=granted_discount,
         )
-        promo.used_count += 1
-        promo.save(update_fields=["used_count"])
+        PromoCode.objects.filter(pk=promo.pk).update(used_count=F("used_count") + 1)
 
         return Response({
             "detail": detail,

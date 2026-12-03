@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
-import { View, Text, StyleSheet, Modal, Pressable, Linking, ActivityIndicator } from "react-native";
+import { View, Text, StyleSheet, Pressable, Linking, ActivityIndicator } from "react-native";
+import { AnimatedModal } from "@/components/ui/motion";
 import { Ionicons } from "@expo/vector-icons";
 import { useTheme, radius } from "@/theme";
 import { Button } from "@/components/ui/Button";
@@ -95,8 +96,7 @@ export function OtherDeviceModal({ visible, phone, password, deviceName, onClose
   ) : null;
 
   return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={step === "done" ? undefined : onClose}>
-      <View style={styles.backdrop}>
+    <AnimatedModal visible={visible} variant="dialog" onRequestClose={step === "done" ? undefined : onClose}>
         <View style={[styles.card, { backgroundColor: colors.card, borderColor: colors.line }]}>
           {step === "ask" ? (
             <>
@@ -178,18 +178,11 @@ export function OtherDeviceModal({ visible, phone, password, deviceName, onClose
             </>
           )}
         </View>
-      </View>
-    </Modal>
+    </AnimatedModal>
   );
 }
 
 const styles = StyleSheet.create({
-  backdrop: {
-    flex: 1,
-    backgroundColor: "rgba(0,0,0,0.6)",
-    justifyContent: "center",
-    padding: 20,
-  },
   card: {
     borderRadius: radius.lg,
     borderWidth: 1,

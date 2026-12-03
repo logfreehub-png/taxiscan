@@ -16,6 +16,7 @@ from . import services as taxi_services
 from . import routing as taxi_routing
 from . import demand as taxi_demand
 from .history import record_route_search, record_local_search
+from .zones import load_zone
 from datetime import timedelta
 from .providers.formula import calculate_price, current_surge, tashkent_now
 
@@ -67,9 +68,40 @@ class EstimateView(APIView):
             user=request.user,
             stops=d.get("stops") or [],
             searcher_key=_searcher_key(request),
+            wait_live=not d.get("progressive"),
         )
         record_route_search(request.user, d, result)
         return Response(result)
+
+
+class RoutePreviewView(APIView):
+    """Manzil tanlanayotganda (xarita surilganda) tezkor ko'rinish: yo'l vaqti va eng arzon narx.
+
+    Telefon probe'si chaqirilmaydi va hech narsa saqlanmaydi (live=False, save=False) —
+    Yandex'dagi "18 min · 29 500 so'm" pufakchasi uchun. Aniq narx "Tayyor" dan keyin
+    odatdagi /estimate/ bilan olinadi.
+    """
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request):
+        try:
+            s_lat, s_lng = float(request.data["start_lat"]), float(request.data["start_lng"])
+            e_lat, e_lng = float(request.data["end_lat"]), float(request.data["end_lng"])
+        except (KeyError, TypeError, ValueError):
+            return Response({"detail": "start_lat, start_lng, end_lat, end_lng kerak"},
+                            status=status.HTTP_400_BAD_REQUEST)
+        tier = request.data.get("tier") or "econom"
+        r = taxi_services.aggregate_estimates(s_lat, s_lng, e_lat, e_lng,
+                                              save=False, live=False)
+        prices = [x["price_uzs"] for x in r["results"]
+                  if x["service"].get("tier") == tier and x.get("price_uzs")]
+        route = r.get("route") or {}
+        return Response({
+            "duration_min": route.get("duration_min"),
+            "distance_km": route.get("distance_km"),
+            "min_price_uzs": min(prices) if prices else None,
+            "geometry": route.get("geometry"),
+        })
 
 
 class QuickLocalView(APIView):
@@ -88,6 +120,41 @@ class QuickLocalView(APIView):
         return Response(result)
 
 
+class CoverageZonesView(APIView):
+    """Poligonli xizmat hududiga ega brendlar (masalan WB Taxi) — xaritada qizil zona chizish uchun.
+
+    Har brend bittadan: polygons — xizmat hududi, exclusions — ichidagi ishlamaydigan
+    zonalar. country — qizil zona chiziladigan davlat chegarasi (O'zbekiston, faqat
+    tashqi ringlar). Koordinatalar GeoJSON tartibida: [lng, lat].
+    """
+    permission_classes = [permissions.AllowAny]
+    _country = None
+
+    @classmethod
+    def country_rings(cls):
+        if cls._country is None:
+            cls._country = [poly[0] for poly in load_zone("uzbekistan")["coordinates"]]
+        return cls._country
+
+    def get(self, request):
+        zones = {}
+        for s in TaxiService.objects.filter(is_active=True).order_by("sort_order"):
+            c = s.coverage_area or {}
+            brand = s.brand or s.name
+            if not c.get("polygons") or brand in zones:
+                continue
+            zones[brand] = {
+                "brand": brand,
+                "color": s.color,
+                "label": c.get("label", ""),
+                "polygons": c["polygons"],
+                # Har poligonning shahri (polygons tartibida) — marshrut faqat bitta shahar ichida
+                "cities": [m.get("city") or m.get("name") or "" for m in (c.get("polygon_meta") or [])],
+                "exclusions": c.get("exclusions") or [],
+            }
+        return Response({"results": list(zones.values()), "country": self.country_rings()})
+
+
 class SiteSettingView(APIView):
     """Sayt global ko'rinish sozlamalari (brend rangi + standart rejim) — ochiq (auth kerak emas)."""
     permission_classes = [permissions.AllowAny]
@@ -95,6 +162,22 @@ class SiteSettingView(APIView):
     def get(self, request):
         s = SiteSetting.get_solo()
         return Response({"brand_color": s.brand_color, "default_theme": s.default_theme})
+
+
+class AppVersionView(APIView):
+    """Mobil ilova uchun minimal (majburiy) versiya. ?platform=android|ios"""
+    permission_classes = [permissions.AllowAny]
+    authentication_classes = []
+
+    def get(self, request):
+        s = SiteSetting.get_solo()
+        platform = request.query_params.get("platform", "android")
+        min_version = s.ios_min_version if platform == "ios" else s.android_min_version
+        return Response({
+            "min_version": (min_version or "").strip(),
+            "message": s.update_message,
+            "android_package": "uz.taxiscan.app",
+        })
 
 
 class ReverseGeocodeView(APIView):

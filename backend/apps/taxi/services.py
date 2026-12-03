@@ -126,6 +126,7 @@ def aggregate_estimates(
     stops=None,
     searcher_key: str | None = None,
     live: bool = True,
+    wait_live: bool = True,
 ):
     """
     Barcha faol taxi xizmatlaridan parallel ravishda narxlarni so'raydi
@@ -133,6 +134,9 @@ def aggregate_estimates(
 
     OSRM dan haqiqiy yo'l masofasi va vaqtini bir marta oladi va barcha
     provayderlarga uzatadi.
+
+    wait_live=False (mobil ilova) — telefondagi real narx kutilmaydi: tayyori
+    (keshda) qo'shiladi, qolgani fonda o'lchanadi va `pending_live` da qaytadi.
     """
     all_services = list(TaxiService.objects.filter(is_active=True).order_by("sort_order"))
 
@@ -141,9 +145,28 @@ def aggregate_estimates(
     # sababi esa unavailable_services'da qaytariladi (brend bo'yicha bittadan).
     services = []
     unavailable = {}
+    tier_gaps = {}  # brand -> shahar: hudud ichida, lekin ba'zi tariflari yo'q
     for s in all_services:
-        if s.covers_point(start_lat, start_lng) and s.covers_point(end_lat, end_lng):
+        in_both = s.covers_area(start_lat, start_lng) and s.covers_area(end_lat, end_lng)
+        if in_both and not s.same_city(start_lat, start_lng, end_lat, end_lng):
+            # Shaharlararo (Toshkent → Farg'ona) — xizmat faqat bir shahar ichida yuradi
+            brand = s.brand or s.name
+            if brand not in unavailable:
+                a, b = s.area_name_at(start_lat, start_lng), s.area_name_at(end_lat, end_lng)
+                unavailable[brand] = {
+                    "brand": brand,
+                    "area": a,
+                    "reason": f"{brand} shaharlararo ishlamaydi ({a} → {b}) — "
+                              f"faqat bitta shahar ichida",
+                }
+        elif s.covers_point(start_lat, start_lng) and s.covers_point(end_lat, end_lng):
             services.append(s)
+        elif in_both:
+            # Masalan WB Buxoroda: Start/Comfort bor, Comfort+/Business yo'q — faqat shu
+            # tarif tushadi, brendning o'zi ro'yxatda qoladi
+            missing_at = (start_lat, start_lng) if not s.tier_available_at(start_lat, start_lng) \
+                else (end_lat, end_lng)
+            tier_gaps.setdefault(s.brand or s.name, s.area_name_at(*missing_at))
         else:
             brand = s.brand or s.name
             if brand not in unavailable:
@@ -153,13 +176,26 @@ def aggregate_estimates(
                     "brand": brand,
                     "area": area,
                     "reason": f"{brand} faqat {area} ichida ishlaydi — "
-                              f"{out_point} manzili hudud tashqarisida",
+                              f"{out_point} manzili xizmat ko'rsatilmaydigan zonada",
                 }
+    tier_names = {"econom": "Start", "comfort": "Comfort", "comfort_plus": "Comfort+",
+                  "business": "Business"}
+    for brand, area in tier_gaps.items():
+        if brand in unavailable:
+            continue
+        have = [tier_names.get(s.tier, s.tier) for s in services if (s.brand or s.name) == brand]
+        unavailable[brand] = {
+            "brand": brand,
+            "area": area,
+            "reason": f"{brand} {area}da faqat {', '.join(have)} tariflari ishlaydi"
+                      if have else f"{brand} {area}da bu tariflarda ishlamaydi",
+        }
     unavailable_services = list(unavailable.values())
 
     if not services:
         return {"results": [], "routes": [], "route": None, "region": None,
                 "unavailable_services": unavailable_services,
+                "pending_live": [], "pending_brands": [],
                 "start": {"lat": start_lat, "lng": start_lng},
                 "end": {"lat": end_lat, "lng": end_lng}}
 
@@ -187,25 +223,43 @@ def aggregate_estimates(
                 unavailable[brand] = {"brand": brand, "area": "", "reason": reason}
 
     # Real narx telefondan (Yandex ~12 s, WB ~15 s) — OSRM bilan parallel boshlanadi.
-    # Oraliq to'xtashli marshrutda olinmaydi: deeplink faqat A→B ni oladi.
+    # Oraliq to'xtashli marshrut (A → B → C) faqat to'xtash nuqtalarini deeplink orqali
+    # qabul qiladigan ilovalarda o'lchanadi: WB (`dst1=`, `dst2=`). Yandex deeplinki
+    # faqat A→B ni oladi — unga to'xtashli marshrut yuborilmaydi.
     live_pool = None
     live_futures = {}
-    if providers and stops:
-        for p in providers:
-            if p in strict:
-                _mark_unavailable(p, "Oraliq to'xtashli marshrutda real narx olinmaydi")
-        providers = []
+    stop_pts = [(s["lat"], s["lng"]) for s in (stops or [])] or None
+    if providers and stop_pts:
+        for p in list(providers):
+            if p not in live_yandex.STOPS_PROVIDERS:
+                if p in strict:
+                    _mark_unavailable(p, "Oraliq to'xtashli marshrutda real narx olinmaydi")
+                providers.remove(p)
     for p in list(providers):
         if not live_yandex.is_enabled(p):
             if p in strict:
                 _mark_unavailable(p, "Real narx servisi o'chiq")
             providers.remove(p)
     live_started = time.monotonic()
+    live_quotes = {}
+    pending_live = []  # real narxi hali kelmagan (o'lchanayotgan) strict providerlar
+    if providers and not wait_live:
+        for p in providers:
+            q, state = live_yandex.peek_or_start(
+                searcher_key, start_lat, start_lng, end_lat, end_lng, p, stops=stop_pts)
+            if q:
+                live_quotes[p] = q
+            elif p in strict and state == "pending":
+                pending_live.append(p)
+            # ESKI: "failed" ham pending'ga qo'shilardi — mobil ilova loading'da
+            # cheksiz qolib ketardi. Endi xato bo'lsa formula narxi chiqadi,
+            # FAIL muddatidan keyin keyingi so'rovda qayta uriniladi.
+        providers = []
     if providers:
         live_pool = ThreadPoolExecutor(max_workers=len(providers))
         live_futures = {
             p: live_pool.submit(live_yandex.get_quote, searcher_key,
-                                start_lat, start_lng, end_lat, end_lng, p)
+                                start_lat, start_lng, end_lat, end_lng, p, stop_pts)
             for p in providers
         }
 
@@ -249,6 +303,10 @@ def aggregate_estimates(
         ).exists()
         if already_saved_recently:
             save = False
+    # Progressiv rejimda yarim javob (real narxlar hali kelmagan) statistikaga
+    # yozilmaydi — to'liq javob (pending yo'q) birinchi kelganda bir marta yoziladi
+    if pending_live:
+        save = False
 
     # Ob-havo keshini bir marta isitamiz — parallel narx so'rovlari kesh'dan oladi
     wx_boost, wx_reason, wx_info = weather_surge()
@@ -267,7 +325,6 @@ def aggregate_estimates(
     # _, not_done = futures_wait(pending, timeout=..., return_when=FIRST_COMPLETED)
     # if not_done:
     #     futures_wait(not_done, timeout=min(..., settings.YANDEX_LIVE_EXTRA_WAIT))
-    live_quotes = {}
     if live_futures:
         # Faqat Yandex/WB kutiladi; Uklon tayyor bo'lsa olinadi, bo'lmasa fonda
         # tugab keshga tushadi va keyingi yangilanishda chiqadi
@@ -312,8 +369,16 @@ def aggregate_estimates(
             )
         return service, result
 
-    with ThreadPoolExecutor(max_workers=max(1, min(8, len(services)))) as ex:
-        fetched = [(s, r) for s, r in ex.map(_fetch, services) if r.is_ok]
+    # Yandex/WB/Uklon uchun ham formula hisoblanadi — telefon ekranida shu tarif
+    # bo'lmasa yoki probe xato bersa brend ro'yxatdan tushib qolmasin (zaxira).
+    # Real narxi hali o'lchanayotganlari (pending) hisoblanmaydi — mijoz kutadi.
+    fallback_services = [s for s in live_services
+                         if live_yandex.provider_of(s) not in pending_live]
+    formula_targets = services + fallback_services
+    with ThreadPoolExecutor(max_workers=max(1, min(8, len(formula_targets)))) as ex:
+        fetched_all = [(s, r) for s, r in ex.map(_fetch, formula_targets) if r.is_ok]
+    fetched = [(s, r) for s, r in fetched_all if s not in live_services]
+    live_formula = [(s, r) for s, r in fetched_all if s in live_services]
 
     # Chaqirilgan joy darajasi (region_level) — barcha brendga teng.
     # Per-brend random farq (region_factor) esa ATAY qo'llanmaydi —
@@ -338,21 +403,42 @@ def aggregate_estimates(
 
     # YANGI: Yandex/WB — faqat telefon ekranidan o'qilgan tariflar. Ekranda
     # bo'lmagan tarif ro'yxatga chiqmaydi.
+    #
+    # YANGI (2.1.0): ekranda shu tarif bo'lmasa (masalan probe Yandex "Start" yoki
+    # Uklon "Layt" ni o'qiy olmasa) — formula × (real/formula nisbati) = "live_est";
+    # real narx umuman bo'lmasa (xato/o'chiq/oraliq to'xtash) — formula. Brend
+    # ro'yxatdan yo'qolmaydi.
     from .providers.base import EstimateResult
-    for service in live_services:
+    for service, result in live_formula:
+        result.price_uzs = _apply_region(result.price_uzs, service.minimum_fare_uzs)
+    formula_by_provider = {}
+    for service, result in live_formula:
+        formula_by_provider.setdefault(live_yandex.provider_of(service), {})[service.tier] = \
+            result.price_uzs
+    live_final = {
+        p: live_yandex.final_tier_prices(live_prices.get(p, {}), fp)
+        for p, fp in formula_by_provider.items()
+    }
+    live_resolved = {}  # service.id -> yakuniy narx (barcha yo'llarda bir xil)
+    for service, result in live_formula:
         p = live_yandex.provider_of(service)
-        price = live_prices.get(p, {}).get(service.tier)
-        if not price:
-            continue
-        trip_min = live_quotes[p].get("trip_min")
-        fetched.append((service, EstimateResult(
-            service_code=service.code,
-            price_uzs=price,
-            distance_km=primary_route["distance_km"],
-            duration_min=trip_min or primary_route["duration_min"],
-            surge=1.0,
-            source="live",
-        )))
+        exact = live_prices.get(p, {}).get(service.tier)
+        if exact:
+            trip_min = live_quotes[p].get("trip_min")
+            result = EstimateResult(
+                service_code=service.code,
+                price_uzs=exact,
+                distance_km=primary_route["distance_km"],
+                duration_min=trip_min or primary_route["duration_min"],
+                surge=1.0,
+                source="live",
+            )
+        elif service.tier in live_final.get(p, {}):
+            result.price_uzs, result.source = live_final[p][service.tier]
+        else:
+            result.source = "formula"
+        live_resolved[service.id] = result.price_uzs
+        fetched.append((service, result))
 
     def _live_price(service):
         """Telefondan o'qilgan narx yoki None."""
@@ -419,6 +505,10 @@ def aggregate_estimates(
             },
         })
 
+    # Zaxira narx bilan chiqqan brend "mavjud emas" ro'yxatida qolmasin
+    shown_brands = {r["service"]["brand"] or r["service"]["name"] for r in results}
+    unavailable_services = [u for u in unavailable_services if u["brand"] not in shown_brands]
+
     results.sort(key=lambda r: r["price_uzs"])
     if results:
         cheapest_price = results[0]["price_uzs"]
@@ -434,7 +524,7 @@ def aggregate_estimates(
             if service in live_services:
                 # Yandex/WB: ilova o'zi yo'l tanlaydi — real narx har yo'lda bir xil.
                 # ESKI: muqobil yo'llarda formula ishlatilardi (calculate_price).
-                price = _live_price(service)
+                price = live_resolved.get(service.id)
                 if not price:
                     continue
             else:
@@ -468,8 +558,10 @@ def aggregate_estimates(
             "prices": per_service,
         })
 
-    # Har bir telefon o'lchovi ML arxiviga BIR MARTA yoziladi (probed_at bo'yicha)
-    for p, q in live_quotes.items():
+    # Har bir telefon o'lchovi ML arxiviga BIR MARTA yoziladi (probed_at bo'yicha).
+    # To'xtashli marshrut narxi yozilmaydi — arxivda faqat A→B (start/end) bor,
+    # A→B→C narxi A→C deb o'rganilib qolardi.
+    for p, q in (live_quotes.items() if not stop_pts else ()):
         _save_live_quote(
             p, q, user, searcher_key, search_id, region,
             start_lat, start_lng, end_lat, end_lng,
@@ -510,6 +602,13 @@ def aggregate_estimates(
             "probed_at": live_quotes["yandex"].get("probed_at"),
             "demand": live_quotes["yandex"].get("demand"),
         } if live_prices.get("yandex") else None,
+        # Real narxi hali o'lchanayotgan brendlar (progressive) — mijoz loading
+        # ko'rsatadi va bir necha soniyadan keyin qayta so'raydi
+        "pending_live": pending_live,
+        "pending_brands": sorted({
+            s.brand or s.name for s in live_services
+            if live_yandex.provider_of(s) in pending_live
+        }),
         # Qaysi brendlar narxi telefondan real olingani
         "live": {
             p: {"probed_at": q.get("probed_at"), "demand": q.get("demand") or ""}
@@ -576,7 +675,18 @@ def quick_local_prices(lat: float, lng: float, sample_distance_km: float = 5.0):
     """Haydovchi turgan joydan sample uzoqlikdagi joyga sample narxlar."""
     import math
     delta = sample_distance_km / 111.0
-    end_lat = lat + delta * math.cos(math.radians(45))
-    end_lng = lng + delta * math.sin(math.radians(45))
+
+    def end_at(deg):
+        return (lat + delta * math.cos(math.radians(deg)),
+                lng + delta * math.sin(math.radians(deg)))
+
+    # Namunaviy manzil yo'nalishi: odatda shimoli-sharq (45°), lekin u hudud cheklangan
+    # xizmat (WB) zonasidan chiqib qolsa — shu yerda ishlaydigan xizmatlarning ko'pi
+    # qamraydigan yo'nalish olinadi (aks holda kichik shaharda WB umuman ko'rinmaydi).
+    here = [s for s in TaxiService.objects.filter(is_active=True) if s.covers_point(lat, lng)]
+    end_lat, end_lng = max(
+        (end_at(deg) for deg in (45, 135, 225, 315, 0, 90, 180, 270)),
+        key=lambda e: sum(s.covers_point(*e) for s in here),
+    )
     # Sun'iy namunaviy marshrut — telefonni band qilmaymiz (live=False)
     return aggregate_estimates(lat, lng, end_lat, end_lng, save=False, live=False)

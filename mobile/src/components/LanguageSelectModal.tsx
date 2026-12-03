@@ -3,9 +3,9 @@ import {
   View,
   Text,
   StyleSheet,
-  Modal,
   Pressable,
 } from "react-native";
+import { AnimatedModal } from "@/components/ui/motion";
 import { Ionicons } from "@expo/vector-icons";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useTheme, radius } from "@/theme";
@@ -33,14 +33,8 @@ export function LanguageSelectModal({
   };
 
   return (
-    <Modal
-      visible={visible}
-      transparent
-      animationType="fade"
-      onRequestClose={onClose}
-    >
-      <Pressable style={styles.overlay} onPress={onClose}>
-        <Pressable
+    <AnimatedModal visible={visible} variant="sheet" onRequestClose={onClose} onBackdropPress={onClose}>
+        <View
           style={[
             styles.sheet,
             {
@@ -48,7 +42,6 @@ export function LanguageSelectModal({
               paddingBottom: insets.bottom + 20,
             },
           ]}
-          onPress={(e) => e.stopPropagation()}
         >
           {/* Top handle bar */}
           <View style={styles.handleWrap}>
@@ -132,9 +125,8 @@ export function LanguageSelectModal({
           <Text style={[styles.notice, { color: colors.inkMuted }]}>
             {t("lang.selectDesc")}
           </Text>
-        </Pressable>
-      </Pressable>
-    </Modal>
+        </View>
+    </AnimatedModal>
   );
 }
 
@@ -191,11 +183,6 @@ export function LanguageSwitchPill({
 }
 
 const styles = StyleSheet.create({
-  overlay: {
-    flex: 1,
-    backgroundColor: "rgba(0,0,0,0.6)",
-    justifyContent: "flex-end",
-  },
   sheet: {
     borderTopLeftRadius: radius.xl,
     borderTopRightRadius: radius.xl,

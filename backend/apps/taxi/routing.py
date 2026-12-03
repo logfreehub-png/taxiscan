@@ -209,6 +209,16 @@ _DISTRICT_UZ = {
     "чилонзор": "Chilonzor", "юнусобод": "Yunusobod", "миробод": "Mirobod",
     "яккасарой": "Yakkasaroy", "шайхонтохур": "Shayxontohur", "олмазор": "Olmazor",
     "яшнобод": "Yashnobod",
+    # Toshkent viloyati tumanlari (shaharga yaqin manzillar, masalan Nazarbek — Zangiota)
+    "зангиатинский": "Zangiota", "зангиата": "Zangiota", "зангиота": "Zangiota",
+    "zangiata": "Zangiota", "zangiota": "Zangiota",
+    "кибрайский": "Qibray", "кибрай": "Qibray", "qibray": "Qibray",
+    "ташкентский": "Toshkent", "урта-чирчикский": "O'rtachirchiq",
+    "уртачирчикский": "O'rtachirchiq", "юкори-чирчикский": "Yuqorichirchiq",
+    "юкоричирчикский": "Yuqorichirchiq", "бостанлыкский": "Bo'stonliq",
+    "паркентский": "Parkent", "пскентский": "Piskent", "аккурганский": "Oqqo'rg'on",
+    "ахангаранский": "Ohangaron", "бекабадский": "Bekobod", "букинский": "Bo'ka",
+    "чиназский": "Chinoz", "янгиюльский": "Yangiyo'l", "куйичирчикский": "Quyichirchiq",
 }
 
 # Kirill -> o'zbek-lotin transliteratsiya (ruscha/kirillcha nomlarni bir xil yozuvga keltirish)
@@ -249,14 +259,32 @@ def _district_uz(raw):
     return _DISTRICT_UZ.get(key, _translit(s))
 
 
+def _hood_uz(name):
+    """'Куйи Дархан махалля' -> 'Kuyi Darxan mahallasi' (ruscha 'махалля' qo'shimchasisiz)."""
+    if not name:
+        return ""
+    s = re.sub(r"\s+(?:махалля|махалла|махаллинский сход|mahallya|maxallya)\.?$", "", name.strip(), flags=re.I)
+    s = _translit(s)
+    return f"{s} mahallasi" if s != _translit(name.strip()) else s
+
+
 def _street_uz(road):
     """'Katartal Street' / 'улица Катартал' -> 'Katartal ko'chasi' (qisqa, mahalliy ko'rinish)."""
     if not road:
         return ""
     r = re.sub(r"\s+", " ", road).strip()
     # Allaqachon o'zbekcha bo'lsa tegmaymiz
-    if re.search(r"ko[''ʻ’`]?cha|prospekti|xiyobon|maydon", r, flags=re.I):
+    if re.search(r"ko[''ʻ’`]?cha|prospekti|xiyobon|maydon|yo[''ʻ’`]li", r, flags=re.I):
         return r
+    # Halqa yo'llari: "Ташкентская Кольцевая Автомобильная Дорога", "Малая кольцевая дорога"
+    if re.search(r"кольцев|ring road", r, flags=re.I):
+        if re.search(r"мал|small|kichik", r, flags=re.I):
+            return "Kichik halqa yo'li"
+        return "Toshkent halqa avtomobil yo'li" if re.search(r"ташкент|tashkent", r, flags=re.I) else "Halqa yo'li"
+    # "... дорога" / "... шоссе" -> "... yo'li"
+    m = re.match(r"^(.+?)\s+(?:дорога|шоссе|road|highway)$", r, flags=re.I)
+    if m:
+        return _translit(m.group(1)) + " yo'li"
     # "2-я улица Катартал" kabi o'rtada kelgan "улица"
     m = re.match(r"^(.+?)\s+(?:улица|ул\.)\s+(.+)$", r, flags=re.I)
     if m:
@@ -466,26 +494,38 @@ def reverse_geocode(lat, lng):
 
         # Qisqa, Yandex/Google uslubida: "Katartal ko'chasi, 1, Chilonzor tumani"
         parts = []
-        road = _street_uz(addr.get("road") or addr.get("pedestrian") or "")
+        road = _street_uz(
+            addr.get("road") or addr.get("pedestrian") or addr.get("living_street")
+            or addr.get("footway") or ""
+        )
         house = addr.get("house_number") or ""
+        # Kvartal/massiv: Chilonzor, Yunusobod kabi joylarda OSM'da ko'cha yo'q,
+        # nuqta faqat "residential: Chilonzor-8" ichida bo'ladi
+        block = _hood_uz(
+            addr.get("residential") or addr.get("neighbourhood") or addr.get("quarter")
+            or addr.get("locality") or ""
+        )
+        # Shahardan tashqarida (Nazarbek kabi) — qishloq/posyolka nomi
+        place = _translit(addr.get("village") or addr.get("hamlet") or addr.get("town") or "")
         if road:
             parts.append(f"{road}, {house}" if house else road)
-        elif house:
-            # Ko'cha topilmasa kvartal/mahalla + uy raqami ("Chilonzor-9, 13/1")
-            loc = _translit(addr.get("neighbourhood") or addr.get("locality") or "")
-            if loc:
-                parts.append(f"{loc}, {house}")
+        elif block or place:
+            # Ko'cha topilmasa kvartal/qishloq + uy raqami ("Chilonzor-8, 37", "Nazarbek, 5")
+            loc = block or place
+            parts.append(f"{loc}, {house}" if house else loc)
 
         squash = lambda s: re.sub(r"\W+", "", s.lower())
         base = squash(parts[0]) if parts else ""
 
-        # Mahalla/kvartal — birinchi qatorda chiqmagan bo'lsa
-        hood = _translit(addr.get("neighbourhood") or addr.get("locality") or addr.get("suburb") or "")
+        # Mahalla/kvartal/qishloq — birinchi qatorda chiqmagan bo'lsa
+        hood = block or place or _hood_uz(addr.get("suburb") or "")
         if hood and squash(hood) not in base:
             parts.append(hood)
 
-        # Tuman
-        district = _district_uz(addr.get("city_district") or addr.get("county") or "")
+        # Tuman (Nominatim Toshkentda uni "district" kalitida beradi)
+        district = _district_uz(
+            addr.get("city_district") or addr.get("district") or addr.get("county") or ""
+        )
         if district:
             parts.append(f"{district} tumani")
         else:

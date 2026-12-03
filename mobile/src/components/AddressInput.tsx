@@ -43,6 +43,7 @@ export function AddressInput({
   iconName = "location-outline",
   iconColor,
   showLocate = false,
+  restrictCity,
   hideField = false,
   open: controlledOpen,
   onOpenChange,
@@ -53,6 +54,8 @@ export function AddressInput({
   iconName?: keyof typeof Ionicons.glyphMap;
   iconColor?: string;
   showLocate?: boolean;
+  /** "Lokatsiyadan tanlash" xaritasi uchun shahar cheklovi (MapPicker.restrictCity) */
+  restrictCity?: string | null;
   /** Kiritish maydonini yashirish (tashqi tugmadan boshqariladi) */
   hideField?: boolean;
   /** Tashqaridan boshqariladigan ochiq holat */
@@ -277,6 +280,7 @@ export function AddressInput({
         visible={mapOpen}
         title={label}
         initial={value}
+        restrictCity={restrictCity}
         onClose={() => setMapOpen(false)}
         onConfirm={(v) => {
           setMapOpen(false);

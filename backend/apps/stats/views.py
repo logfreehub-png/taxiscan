@@ -9,6 +9,23 @@ from datetime import timedelta
 from apps.taxi.models import PriceEstimate, TaxiService, Region
 
 
+def _days_param(request, default: int, max_days: int = 90) -> int:
+    """?days= ni xavfsiz o'qiydi. ESKI: int() to'g'ridan-to'g'ri — "abc" bo'lsa 500 xato."""
+    try:
+        days = int(request.query_params.get("days", default))
+    except (TypeError, ValueError):
+        return default
+    return max(1, min(days, max_days))
+
+
+def _int_param(request, name: str):
+    """?region= / ?service= — raqam bo'lmasa e'tiborsiz qoldiriladi (500 o'rniga)."""
+    try:
+        return int(request.query_params.get(name))
+    except (TypeError, ValueError):
+        return None
+
+
 class HourlyByBrandView(APIView):
     """BUGUNGI kun (00:00→hozir) bo'yicha har bir brend narx DINAMIKASI.
 
@@ -173,8 +190,8 @@ class DailyStatsView(APIView):
     permission_classes = [permissions.AllowAny]
 
     def get(self, request):
-        days = int(request.query_params.get("days", 1))
-        region_id = request.query_params.get("region")
+        days = _days_param(request, 1)
+        region_id = _int_param(request, "region")
 
         since = timezone.now() - timedelta(days=days)
         qs = PriceEstimate.objects.filter(created_at__gte=since)
@@ -210,7 +227,7 @@ class DailyStatsView(APIView):
 
         return Response({
             "period_days": days,
-            "region_id": int(region_id) if region_id else None,
+            "region_id": region_id,
             "total_requests": qs.count(),
             "services": results,
         })
@@ -221,7 +238,7 @@ class RegionStatsView(APIView):
     permission_classes = [permissions.AllowAny]
 
     def get(self, request):
-        days = int(request.query_params.get("days", 7))
+        days = _days_param(request, 7)
         since = timezone.now() - timedelta(days=days)
 
         qs = (PriceEstimate.objects
@@ -254,9 +271,9 @@ class TimeSeriesView(APIView):
     permission_classes = [permissions.AllowAny]
 
     def get(self, request):
-        days = int(request.query_params.get("days", 14))
-        service_id = request.query_params.get("service")
-        region_id = request.query_params.get("region")
+        days = _days_param(request, 14)
+        service_id = _int_param(request, "service")
+        region_id = _int_param(request, "region")
 
         since = timezone.now() - timedelta(days=days)
         qs = PriceEstimate.objects.filter(created_at__gte=since)
@@ -295,9 +312,9 @@ class HourlyStatsView(APIView):
     permission_classes = [permissions.AllowAny]
 
     def get(self, request):
-        days = int(request.query_params.get("days", 1))
-        region_id = request.query_params.get("region")
-        service_id = request.query_params.get("service")
+        days = _days_param(request, 1)
+        region_id = _int_param(request, "region")
+        service_id = _int_param(request, "service")
 
         since = timezone.now() - timedelta(days=days)
         qs = PriceEstimate.objects.filter(created_at__gte=since)
@@ -345,8 +362,8 @@ class HourlyStatsView(APIView):
         active_avg = [p["avg_price"] for p in points if p["avg_price"]]
         return Response({
             "period_days": days,
-            "region_id": int(region_id) if region_id else None,
-            "service_id": int(service_id) if service_id else None,
+            "region_id": region_id,
+            "service_id": service_id,
             "overall_avg": int(sum(active_avg) / len(active_avg)) if active_avg else 0,
             "peak_hour": max(points, key=lambda p: p["avg_price"])["hour"] if active_avg else None,
             "cheap_hour": min(

@@ -107,11 +107,18 @@ export const Field = React.forwardRef<
 
 /**
  * O'zbekiston raqamidan 9 ta mahalliy raqamni ajratib olish (998 prefiksisiz)
+ *
+ * 998 faqat haqiqiy prefiks bo'lsa olib tashlanadi: "+998..." yoki to'liq
+ * 12 xonali "998901234567". Aks holda (99) 8xx... kabi mahalliy raqam
+ * terilayotganda "998" prefiks deb o'chib ketardi.
  */
 export function extractUzPhoneDigits(raw: string): string {
   if (!raw) return "";
-  let digits = String(raw).replace(/\D/g, "");
-  if (digits.startsWith("998")) {
+  const text = String(raw).trim();
+  let digits = text.replace(/\D/g, "");
+  const hasPrefix =
+    digits.startsWith("998") && (text.startsWith("+") || digits.length >= 12);
+  if (hasPrefix) {
     digits = digits.slice(3);
   }
   return digits.slice(0, 9);

@@ -100,7 +100,15 @@ export interface RouteFromApi {
   is_fastest: boolean;
   is_cheapest_route: boolean;
   cheapest_price_uzs: number;
-  prices: Array<{ service_id: number; brand: string; tier: string; color: string; price_uzs: number }>;
+  prices: Array<{
+    service_id: number;
+    service_code: string;
+    name: string;
+    brand: string;
+    tier: string;
+    color: string;
+    price_uzs: number;
+  }>;
 }
 
 export interface EstimateResponse {
@@ -116,6 +124,11 @@ export interface EstimateResponse {
   routes?: RouteFromApi[];
   results: PriceRow[];
   current_surge: number;
+  /** Bu yo'nalishda ishlamaydigan brendlar (hududdan tashqari, shaharlararo, tarif yo'q) */
+  unavailable_services?: { brand: string; area: string; reason: string }[];
+  /** Real narxi hali telefondan o'lchanayotgan providerlar ("yandex" | "wb" | "uklon") — progressive rejim */
+  pending_live?: string[];
+  pending_brands?: string[];
 }
 
 export interface DemandRegion {

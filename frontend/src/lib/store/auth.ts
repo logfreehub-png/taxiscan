@@ -94,9 +94,12 @@ export const useAuth = create<AuthState>()(
       },
 
       register: async (data) => {
+        // device_id bilan — aks holda token qurilma sessiyasiga bog'lanmaydi
+        // (logout uni serverda bekor qila olmasdi, "1 qurilma" tekshiruvi ko'rmasdi)
+        const dev = getDeviceInfo();
         const r = await apiPost<{ user: User; access: string; refresh: string }>(
           "/auth/register/",
-          data,
+          { ...data, device_id: dev.id, device_name: dev.name },
           { auth: false }
         );
         setTokens(r.access, r.refresh);

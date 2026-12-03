@@ -10,6 +10,8 @@ import { LanguageProvider } from "@/i18n";
 import { parseLocationUri, useGeoIntentStore } from "@/lib/geoIntent";
 import { Alert } from "react-native";
 import { onSessionRevoked, clearTokens } from "@/lib/api/client";
+import { AppAlertHost } from "@/components/ui/AppAlert";
+import { ForceUpdateGate } from "@/components/ForceUpdateGate";
 
 /**
  * Akkauntga boshqa qurilmadan (kod bilan tasdiqlab) kirilsa — server shu qurilma
@@ -99,6 +101,9 @@ function RootNavigator() {
         <Stack.Screen name="(auth)" />
         <Stack.Screen name="(tabs)" />
       </Stack>
+      <AppAlertHost />
+      {/* Eski versiya — majburiy yangilash oynasi (hamma narsaning ustida) */}
+      <ForceUpdateGate />
     </>
   );
 }
