@@ -6,9 +6,10 @@ from django.contrib.auth import get_user_model
 from django.db.models import Sum, Count, Q
 from django.utils import timezone
 from datetime import timedelta
+import re
 
 from apps.billing.models import Transaction, Subscription, Card
-from apps.taxi.models import PriceEstimate, DriverPanelSettings, Province
+from apps.taxi.models import PriceEstimate, DriverPanelSettings, Province, SiteSetting
 from apps.taxi.provinces import closed_message
 from apps.taxi import demand as taxi_demand
 from apps.users import notifications as notif_utils
@@ -585,3 +586,51 @@ class ProvinceDetailView(APIView):
         p.is_open = val
         p.save(update_fields=["is_open", "updated_at"])
         return Response(_province_json(p))
+
+
+_VERSION_RX = re.compile(r"^\d+(\.\d+){0,3}$")
+
+
+def _app_version_json(s):
+    return {
+        "android_min_version": s.android_min_version,
+        "ios_min_version": s.ios_min_version,
+        "update_message": s.update_message,
+        "updated_at": s.updated_at,
+    }
+
+
+class AppVersionSettingsView(APIView):
+    """Mobil ilovaning majburiy yangilanishi (SiteSetting'dagi maydonlar).
+
+    GET   — joriy minimal versiyalar.
+    PATCH {"android_min_version": "2.1.1", "ios_min_version": "", "update_message": "..."}
+    Ilova versiyasi minimaldan past bo'lsa, ilovada "Yangilash" oynasi chiqadi
+    (Play Market'ga olib boradi). Bo'sh qiymat — tekshiruv o'chadi.
+    """
+    permission_classes = [IsAdminRole]
+
+    def get(self, request):
+        return Response(_app_version_json(SiteSetting.get_solo()))
+
+    def patch(self, request):
+        s = SiteSetting.get_solo()
+        fields = []
+        for key in ("android_min_version", "ios_min_version"):
+            if key in request.data:
+                val = str(request.data.get(key) or "").strip()
+                if val and not _VERSION_RX.match(val):
+                    return Response({"detail": "Versiya 2.1.1 ko'rinishida bo'lsin"},
+                                    status=status.HTTP_400_BAD_REQUEST)
+                setattr(s, key, val)
+                fields.append(key)
+        if "update_message" in request.data:
+            msg = str(request.data.get("update_message") or "").strip()
+            if len(msg) > 300:
+                return Response({"detail": "Matn 300 belgidan oshmasin"},
+                                status=status.HTTP_400_BAD_REQUEST)
+            s.update_message = msg
+            fields.append("update_message")
+        if fields:
+            s.save(update_fields=fields + ["updated_at"])
+        return Response(_app_version_json(s))
