@@ -24,6 +24,7 @@ import {
   UserPlus,
   MapPinOff,
   Smartphone,
+  Gift,
 } from "lucide-react";
 import { useTheme } from "@/lib/theme";
 
@@ -33,6 +34,7 @@ const NAV = [
   { href: "/admin/provinces", label: "Viloyatlar", icon: MapPinOff },
   { href: "/admin/notifications", label: "Xabarlar", icon: Bell },
   { href: "/admin/promo", label: "Promo-kodlar", icon: Ticket },
+  { href: "/admin/trial", label: "Tekin sinov", icon: Gift },
   { href: "/admin/users", label: "Yo'lovchilar", icon: Users },
   { href: "/admin/drivers", label: "Haydovchilar", icon: Car },
   { href: "/admin/transactions", label: "Tranzaksiyalar", icon: Receipt },
