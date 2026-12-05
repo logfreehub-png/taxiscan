@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { AppState } from "react-native";
 import { apiGet } from "@/lib/api/client";
 import type { MapRestrictedZone } from "@/components/MapWebView";
 
@@ -14,12 +15,15 @@ interface CoverageZoneDto {
 const toLatLng = (ring: [number, number][]) =>
   ring.map(([lng, lat]) => [lat, lng] as [number, number]);
 
-// Bir marta yuklanadi — zonalar kamdan-kam o'zgaradi
+// Zonalar keshlanadi, lekin admin viloyatni yopsa/ochsa (yopiq viloyat shaharlari
+// qizil zonaga qo'shiladi) yangilanishi kerak — TTL o'tgach qayta yuklanadi
+const TTL_MS = 2 * 60_000;
 let cache: MapRestrictedZone[] | null = null;
+let cachedAt = 0;
 let pending: Promise<MapRestrictedZone[]> | null = null;
 
 function loadZones(): Promise<MapRestrictedZone[]> {
-  if (cache) return Promise.resolve(cache);
+  if (cache && Date.now() - cachedAt < TTL_MS) return Promise.resolve(cache);
   if (!pending) {
     pending = apiGet<{ results: CoverageZoneDto[]; country?: [number, number][][] }>("/taxi/coverage-zones/", { auth: false })
       .then((r) => {
@@ -32,11 +36,13 @@ function loadZones(): Promise<MapRestrictedZone[]> {
           exclusions: z.exclusions.map(toLatLng),
           country,
         }));
+        cachedAt = Date.now();
+        pending = null;
         return cache;
       })
       .catch(() => {
         pending = null; // keyingi safar qayta urinib ko'radi
-        return [];
+        return cache || [];
       });
   }
   return pending;
@@ -158,9 +164,15 @@ export function useCoverageZones(): MapRestrictedZone[] {
   const [zones, setZones] = useState<MapRestrictedZone[]>(cache || []);
   useEffect(() => {
     let alive = true;
-    loadZones().then((z) => alive && setZones(z));
+    const refresh = () => loadZones().then((z) => alive && setZones(z));
+    refresh();
+    // Ilova oldinga chiqqanda va vaqti-vaqti bilan — admin o'zgarishi xaritaga tushsin
+    const sub = AppState.addEventListener("change", (st) => st === "active" && refresh());
+    const timer = setInterval(refresh, TTL_MS);
     return () => {
       alive = false;
+      sub.remove();
+      clearInterval(timer);
     };
   }, []);
   return zones;

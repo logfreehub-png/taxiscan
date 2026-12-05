@@ -25,6 +25,7 @@ import { apiPatch, apiPost, apiUpload } from "@/lib/api/client";
 import { useIsPremium } from "@/lib/subscription";
 import { PaywallSheet } from "@/components/PaywallSheet";
 import { AnimatedModal } from "@/components/ui/motion";
+import { currentAppVersion } from "@/components/ForceUpdateGate";
 
 export function ProfileScreen() {
   const { colors, mode, setMode } = useTheme();
@@ -251,7 +252,7 @@ export function ProfileScreen() {
         />
         <ActionRow
           icon="information-circle-outline"
-          label={t("nav.version")}
+          label={t("nav.version", { version: currentAppVersion() })}
           colors={colors}
           last
           chevron={false}

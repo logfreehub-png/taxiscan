@@ -7,6 +7,7 @@ import { useAuth } from "@/store/auth";
 import { useTheme } from "@/theme";
 import { registerPushToken } from "@/lib/push";
 import { ProfileCompletePrompt } from "@/components/ProfileCompletePrompt";
+import { ServiceAreaGate } from "@/components/ServiceAreaGate";
 
 import { useI18n } from "@/i18n";
 
@@ -43,7 +44,7 @@ export default function TabsLayout() {
       );
 
   return (
-    <>
+    <ServiceAreaGate>
     <ProfileCompletePrompt />
     <Tabs
       screenOptions={{
@@ -100,6 +101,6 @@ export default function TabsLayout() {
         }}
       />
     </Tabs>
-    </>
+    </ServiceAreaGate>
   );
 }

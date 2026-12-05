@@ -5,6 +5,7 @@ from .views import (
     NotificationBatchListView, NotificationBatchDeleteView,
     UserSearchHistoryView, AdminAccountsView, AdminAccountDetailView,
     GlobalSearchHistoryView, GrantSubscriptionView,
+    ProvinceListView, ProvinceDetailView,
 )
 
 urlpatterns = [
@@ -21,6 +22,8 @@ urlpatterns = [
     path("transactions/", TransactionListView.as_view(), name="admin-transactions"),
     path("settings/", DriverPanelSettingsView.as_view(), name="admin-settings"),
     path("demand/", AdminDemandView.as_view(), name="admin-demand"),
+    path("provinces/", ProvinceListView.as_view(), name="admin-provinces"),
+    path("provinces/<slug:slug>/", ProvinceDetailView.as_view(), name="admin-province-detail"),
     path("send-notification/", SendNotificationView.as_view(), name="admin-send-notification"),
     path("notification-batches/", NotificationBatchListView.as_view(), name="admin-notification-batches"),
     path("notification-batches/<int:pk>/", NotificationBatchDeleteView.as_view(), name="admin-notification-batch-delete"),

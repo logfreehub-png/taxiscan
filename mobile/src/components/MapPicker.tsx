@@ -16,7 +16,7 @@ import { Button } from "@/components/ui/Button";
 import { MapWebView, type MapWebViewHandle } from "@/components/MapWebView";
 import { reverseGeocode, shortenLabel } from "@/lib/api/geocoding";
 import type { AddressValue } from "@/components/AddressInput";
-import { useCoverageZones, snapToServiceArea } from "@/lib/coverageZones";
+import { useCoverageZones, snapToServiceArea, isInServiceArea } from "@/lib/coverageZones";
 
 export function MapPicker({
   visible,
@@ -25,6 +25,7 @@ export function MapPicker({
   onConfirm,
   onPick,
   restrictCity,
+  homePoint,
   onClose,
 }: {
   visible: boolean;
@@ -39,6 +40,8 @@ export function MapPicker({
    * Berilmasa (A uchun) — eng yaqin xizmat hududiga qaytariladi.
    */
   restrictCity?: string | null;
+  /** A uchun: pin qizil zonaga tushsa qaytariladigan joy (foydalanuvchi GPS'i) */
+  homePoint?: { lat: number; lng: number } | null;
   onClose: () => void;
 }) {
   const { colors, isDark } = useTheme();
@@ -63,7 +66,13 @@ export function MapPicker({
   // Xarita to'xtaganda — markazni reverse-geocode qilamiz (debounce)
   const handleCenter = (lat: number, lng: number) => {
     // Qizil zonaga tushsa — eng yaqin ishlaydigan joyga qaytaramiz (keyin qayta chaqiriladi)
-    const fix = restrictCity === null ? null : snapToServiceArea(coverageZones, lat, lng, restrictCity);
+    // A (restrictCity berilmagan): qizil zonada — GPS turgan joyga qaytariladi
+    const home =
+      restrictCity === undefined && homePoint && !isInServiceArea(coverageZones, lat, lng)
+        ? homePoint
+        : null;
+    const fix =
+      home ?? (restrictCity === null ? null : snapToServiceArea(coverageZones, lat, lng, restrictCity));
     if (fix) {
       mapRef.current?.recenter(fix.lat, fix.lng);
       return;

@@ -17,6 +17,7 @@ from . import routing as taxi_routing
 from . import demand as taxi_demand
 from .history import record_route_search, record_local_search
 from .zones import load_zone
+from .provinces import closed_response_payload, service_area, province_is_closed_at
 from datetime import timedelta
 from .providers.formula import calculate_price, current_surge, tashkent_now
 
@@ -59,6 +60,9 @@ class EstimateView(APIView):
         serializer = EstimateRequestSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         d = serializer.validated_data
+        closed = closed_response_payload(d["start_lat"], d["start_lng"])
+        if closed:
+            return Response(closed, status=status.HTTP_403_FORBIDDEN)
 
         result = taxi_services.aggregate_estimates(
             start_lat=d["start_lat"],
@@ -90,6 +94,9 @@ class RoutePreviewView(APIView):
         except (KeyError, TypeError, ValueError):
             return Response({"detail": "start_lat, start_lng, end_lat, end_lng kerak"},
                             status=status.HTTP_400_BAD_REQUEST)
+        closed = closed_response_payload(s_lat, s_lng)
+        if closed:
+            return Response(closed, status=status.HTTP_403_FORBIDDEN)
         tier = request.data.get("tier") or "econom"
         r = taxi_services.aggregate_estimates(s_lat, s_lng, e_lat, e_lng,
                                               save=False, live=False)
@@ -111,6 +118,9 @@ class QuickLocalView(APIView):
         serializer = QuickLocalRequestSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         d = serializer.validated_data
+        closed = closed_response_payload(d["lat"], d["lng"])
+        if closed:
+            return Response(closed, status=status.HTTP_403_FORBIDDEN)
         result = taxi_services.quick_local_prices(
             lat=d["lat"],
             lng=d["lng"],
@@ -118,6 +128,28 @@ class QuickLocalView(APIView):
         )
         record_local_search(request.user, d["lat"], d["lng"], result)
         return Response(result)
+
+
+class ServiceAreaView(APIView):
+    """Foydalanuvchi joylashuvi bo'yicha: TaxiScan shu viloyatda ishlaydimi.
+
+    GET ?lat=..&lng=.. -> {"available": bool, "province": {slug, name} | null, "message": str}
+    Admin viloyatni yopsa available=false va "tez kunlarda qo'shiladi" matni qaytadi.
+    """
+    permission_classes = [permissions.AllowAny]
+
+    def get(self, request):
+        return Response(service_area(request.query_params.get("lat"),
+                                     request.query_params.get("lng")))
+
+
+def _ring_in_closed_province(ring) -> bool:
+    """Shahar poligoni (ring, [lng, lat]) markazi yopiq viloyatdami."""
+    if not ring:
+        return False
+    lng = sum(p[0] for p in ring) / len(ring)
+    lat = sum(p[1] for p in ring) / len(ring)
+    return province_is_closed_at(lat, lng)
 
 
 class CoverageZonesView(APIView):
@@ -143,13 +175,17 @@ class CoverageZonesView(APIView):
             brand = s.brand or s.name
             if not c.get("polygons") or brand in zones:
                 continue
+            # Har poligonning shahri (polygons tartibida) — marshrut faqat bitta shahar ichida
+            cities = [m.get("city") or m.get("name") or "" for m in (c.get("polygon_meta") or [])]
+            # Admin yopgan viloyatdagi shaharlar xizmat hududidan chiqariladi — xaritada
+            # ular ham qizil zonaga qo'shiladi; viloyat ochilsa yana oq bo'ladi
+            keep = [i for i, ring in enumerate(c["polygons"]) if not _ring_in_closed_province(ring)]
             zones[brand] = {
                 "brand": brand,
                 "color": s.color,
                 "label": c.get("label", ""),
-                "polygons": c["polygons"],
-                # Har poligonning shahri (polygons tartibida) — marshrut faqat bitta shahar ichida
-                "cities": [m.get("city") or m.get("name") or "" for m in (c.get("polygon_meta") or [])],
+                "polygons": [c["polygons"][i] for i in keep],
+                "cities": [cities[i] for i in keep if i < len(cities)],
                 "exclusions": c.get("exclusions") or [],
             }
         return Response({"results": list(zones.values()), "country": self.country_rings()})

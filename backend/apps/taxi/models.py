@@ -309,6 +309,33 @@ class SiteSetting(models.Model):
         return obj
 
 
+class Province(models.Model):
+    """Viloyat (va Toshkent shahri, Qoraqalpog'iston) — admin xizmatni yopib/ochadi.
+
+    Yopiq viloyatda TaxiScan ishlamaydi: foydalanuvchi joylashuvi shu viloyatda
+    bo'lsa ilova "tez kunlarda qo'shiladi" ekranini ko'rsatadi, narx API'lari
+    region_closed qaytaradi. Chegara poligonlari zones/provinces.json da (slug bo'yicha).
+    """
+    slug = models.SlugField("Kod", max_length=40, unique=True)
+    name = models.CharField("Nomi", max_length=100)
+    is_open = models.BooleanField("Ochiq (ilova ishlaydi)", default=True)
+    sort_order = models.PositiveSmallIntegerField("Tartib", default=0)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "Viloyat (xizmat hududi)"
+        verbose_name_plural = "Viloyatlar (xizmat hududi)"
+        ordering = ["sort_order", "name"]
+
+    def __str__(self):
+        return f"{self.name} ({'ochiq' if self.is_open else 'yopiq'})"
+
+    def save(self, *args, **kwargs):
+        super().save(*args, **kwargs)
+        from .provinces import invalidate_status
+        invalidate_status()
+
+
 class SearchHistory(models.Model):
     """Foydalanuvchining har bir qidiruvi (admin panelda tarix sifatida ko'rinadi).
 

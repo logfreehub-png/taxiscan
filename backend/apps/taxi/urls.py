@@ -16,6 +16,7 @@ from .views import (
     AppVersionView,
     CoverageZonesView,
     RoutePreviewView,
+    ServiceAreaView,
 )
 
 router = DefaultRouter()
@@ -36,5 +37,6 @@ urlpatterns = [
     path("site-settings/", SiteSettingView.as_view(), name="site-settings"),
     path("app-version/", AppVersionView.as_view(), name="app-version"),
     path("coverage-zones/", CoverageZonesView.as_view(), name="coverage-zones"),
+    path("service-area/", ServiceAreaView.as_view(), name="service-area"),
     path("", include(router.urls)),
 ]

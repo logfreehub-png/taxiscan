@@ -13,6 +13,7 @@ import { useRouter, Link } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useTheme } from "@/theme";
+import { useKeyboardAware } from "@/lib/useKeyboardAware";
 import { useI18n } from "@/i18n";
 import { Logo } from "@/components/ui/Header";
 import { Field, PhoneField } from "@/components/ui/Input";
@@ -25,6 +26,7 @@ export default function ForgotPasswordScreen() {
   const router = useRouter();
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
+  const kb = useKeyboardAware();
   const { t } = useI18n();
 
   const [step, setStep] = useState<"phone" | "verify" | "password">("phone");
@@ -137,7 +139,10 @@ export default function ForgotPasswordScreen() {
       </View>
 
       <ScrollView
-        contentContainerStyle={[styles.scrollContent, { paddingBottom: insets.bottom + 24 }]}
+        ref={kb.scrollRef}
+        onScroll={kb.onScroll}
+        scrollEventThrottle={kb.scrollEventThrottle}
+        contentContainerStyle={[styles.scrollContent, { paddingBottom: insets.bottom + 24 + kb.kbHeight }]}
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="on-drag"
         showsVerticalScrollIndicator={false}

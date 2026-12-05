@@ -2,7 +2,7 @@
   "expo": {
     "name": "TaxiScan",
     "slug": "taxiscan",
-    "version": "2.1.0",
+    "version": "2.1.1",
     "scheme": "taxiscan",
     "icon": "./assets/icon.png",
     "orientation": "portrait",
@@ -25,7 +25,7 @@
     },
     "android": {
       "package": "uz.taxiscan.app",
-      "versionCode": 3,
+      "versionCode": 6,
       "permissions": [
         "ACCESS_FINE_LOCATION",
         "ACCESS_COARSE_LOCATION"

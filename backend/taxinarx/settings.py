@@ -268,6 +268,8 @@ UKLON_LIVE_HTTP_TIMEOUT = float(os.environ.get("UKLON_LIVE_HTTP_TIMEOUT", "180")
 # Bitta foydalanuvchi + marshrut uchun real narx shuncha soniya qayta ishlatiladi
 # (mobil ilova har 15 s so'raydi, telefonga esa bir marta boriladi)
 YANDEX_LIVE_REUSE_SECONDS = int(os.environ.get("YANDEX_LIVE_REUSE_SECONDS", "600"))
+# Shundan eski real narx ko'rsatib turiladi, lekin fonda qayta o'lchanadi (narx yangi bo'lsin)
+YANDEX_LIVE_REFRESH_SECONDS = int(os.environ.get("YANDEX_LIVE_REFRESH_SECONDS", "90"))
 # Telefon xato bersa, shu marshrutga shuncha soniya qayta urinilmaydi
 YANDEX_LIVE_FAIL_SECONDS = int(os.environ.get("YANDEX_LIVE_FAIL_SECONDS", "120"))
 

@@ -2,6 +2,7 @@ import React from "react";
 import { View, StyleSheet, ScrollView, RefreshControl } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useTheme } from "@/theme";
+import { useKeyboardAware } from "@/lib/useKeyboardAware";
 
 /**
  * Standart ekran konteyneri — barcha qurilma o'lchamlarida bir xil,
@@ -22,6 +23,7 @@ export function Screen({
 }) {
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
+  const kb = useKeyboardAware();
 
   if (!scroll) {
     return (
@@ -33,11 +35,14 @@ export function Screen({
 
   return (
     <ScrollView
+      ref={kb.scrollRef}
+      onScroll={kb.onScroll}
+      scrollEventThrottle={kb.scrollEventThrottle}
       style={[styles.flex, { backgroundColor: colors.bg }]}
       contentContainerStyle={[
         styles.content,
-        { paddingTop: insets.top + 8, paddingBottom: insets.bottom + 96 },
         contentStyle,
+        { paddingTop: insets.top + 8, paddingBottom: insets.bottom + 96 + kb.kbHeight },
       ]}
       keyboardShouldPersistTaps="handled"
       showsVerticalScrollIndicator={false}

@@ -8,7 +8,8 @@ from django.utils import timezone
 from datetime import timedelta
 
 from apps.billing.models import Transaction, Subscription, Card
-from apps.taxi.models import PriceEstimate, DriverPanelSettings
+from apps.taxi.models import PriceEstimate, DriverPanelSettings, Province
+from apps.taxi.provinces import closed_message
 from apps.taxi import demand as taxi_demand
 from apps.users import notifications as notif_utils
 from apps.users.models import NotificationKind, NotificationBatch, Notification
@@ -555,3 +556,32 @@ class GrantSubscriptionView(APIView):
             "subscription": AdminSubscriptionSerializer(sub).data,
             "grant": self._grant_json(grant),
         }, status=201)
+
+
+def _province_json(p):
+    return {"slug": p.slug, "name": p.name, "is_open": p.is_open,
+            "closed_message": closed_message(p.name), "updated_at": p.updated_at}
+
+
+class ProvinceListView(APIView):
+    """Viloyatlar ro'yxati — qaysilarida TaxiScan ishlaydi (ochiq/yopiq)."""
+    permission_classes = [IsAdminRole]
+
+    def get(self, request):
+        return Response({"results": [_province_json(p) for p in Province.objects.all()]})
+
+
+class ProvinceDetailView(APIView):
+    """PATCH {"is_open": bool} — viloyatni yopish/ochish."""
+    permission_classes = [IsAdminRole]
+
+    def patch(self, request, slug):
+        p = Province.objects.filter(slug=slug).first()
+        if not p:
+            return Response({"detail": "Viloyat topilmadi"}, status=status.HTTP_404_NOT_FOUND)
+        val = request.data.get("is_open")
+        if not isinstance(val, bool):
+            return Response({"detail": "is_open (true/false) kerak"}, status=status.HTTP_400_BAD_REQUEST)
+        p.is_open = val
+        p.save(update_fields=["is_open", "updated_at"])
+        return Response(_province_json(p))
