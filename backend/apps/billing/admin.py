@@ -1,5 +1,18 @@
 from django.contrib import admin
-from .models import Subscription, Transaction, Card, PromoCode, PromoRedemption, SubscriptionGrant
+from .models import (
+    Subscription, Transaction, Card, PromoCode, PromoRedemption, SubscriptionGrant, BillingSetting,
+)
+
+
+@admin.register(BillingSetting)
+class BillingSettingAdmin(admin.ModelAdmin):
+    list_display = ("__str__", "free_trial_days", "updated_at")
+
+    def has_add_permission(self, request):
+        return not BillingSetting.objects.exists()
+
+    def has_delete_permission(self, request, obj=None):
+        return False
 
 
 @admin.register(Subscription)

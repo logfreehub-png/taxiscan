@@ -6,8 +6,40 @@ from datetime import timedelta
 
 
 def free_trial_days() -> int:
-    """Ro'yxatdan o'tgandagi bepul sinov muddati (kun)."""
-    return int(settings.TAXINARX.get("FREE_TRIAL_DAYS", 1))
+    """Ro'yxatdan o'tgandagi bepul sinov muddati (kun).
+
+    Admin panel → "Tekin sinov" (BillingSetting) dan olinadi; jadval hali yo'q bo'lsa
+    (migratsiyadan oldin) settings.TAXINARX["FREE_TRIAL_DAYS"] ishlatiladi.
+    """
+    try:
+        return BillingSetting.get_solo().free_trial_days
+    except Exception:
+        return int(settings.TAXINARX.get("FREE_TRIAL_DAYS", 1))
+
+
+class BillingSetting(models.Model):
+    """Obuna global sozlamalari (singleton, pk=1) — admin paneldan boshqariladi.
+
+    free_trial_days — yangi ro'yxatdan o'tgan foydalanuvchiga beriladigan tekin kunlar.
+    O'zgarish faqat shundan keyin ro'yxatdan o'tganlarga ta'sir qiladi.
+    """
+    free_trial_days = models.PositiveIntegerField(
+        "Yangi foydalanuvchiga tekin kunlar", default=7,
+        help_text="Ro'yxatdan o'tganda beriladigan bepul sinov muddati (kun). 0 — tekin muddat yo'q.",
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "Obuna sozlamasi"
+        verbose_name_plural = "Obuna sozlamalari"
+
+    def __str__(self):
+        return f"Tekin sinov: {self.free_trial_days} kun"
+
+    @classmethod
+    def get_solo(cls):
+        obj, _ = cls.objects.get_or_create(pk=1)
+        return obj
 
 
 def subscription_price_uzs(user) -> int:

@@ -6,6 +6,7 @@ from .views import (
     UserSearchHistoryView, AdminAccountsView, AdminAccountDetailView,
     GlobalSearchHistoryView, GrantSubscriptionView,
     ProvinceListView, ProvinceDetailView, AppVersionSettingsView,
+    TrialSettingsView,
 )
 
 urlpatterns = [
@@ -24,6 +25,7 @@ urlpatterns = [
     path("demand/", AdminDemandView.as_view(), name="admin-demand"),
     path("provinces/", ProvinceListView.as_view(), name="admin-provinces"),
     path("provinces/<slug:slug>/", ProvinceDetailView.as_view(), name="admin-province-detail"),
+    path("trial/", TrialSettingsView.as_view(), name="admin-trial"),
     path("app-version/", AppVersionSettingsView.as_view(), name="admin-app-version"),
     path("send-notification/", SendNotificationView.as_view(), name="admin-send-notification"),
     path("notification-batches/", NotificationBatchListView.as_view(), name="admin-notification-batches"),

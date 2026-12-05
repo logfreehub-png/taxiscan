@@ -8,7 +8,7 @@ from django.utils import timezone
 from datetime import timedelta
 import re
 
-from apps.billing.models import Transaction, Subscription, Card
+from apps.billing.models import Transaction, Subscription, Card, BillingSetting
 from apps.taxi.models import PriceEstimate, DriverPanelSettings, Province, SiteSetting
 from apps.taxi.provinces import closed_message
 from apps.taxi import demand as taxi_demand
@@ -634,3 +634,40 @@ class AppVersionSettingsView(APIView):
         if fields:
             s.save(update_fields=fields + ["updated_at"])
         return Response(_app_version_json(s))
+
+
+TRIAL_DAYS_MAX = 365
+
+
+def _trial_json(s):
+    return {
+        "free_trial_days": s.free_trial_days,
+        "trial_users": Subscription.objects.filter(status="trial").count(),
+        "updated_at": s.updated_at,
+    }
+
+
+class TrialSettingsView(APIView):
+    """Yangi foydalanuvchilarga beriladigan tekin sinov muddati.
+
+    GET   — joriy kunlar soni.
+    PATCH {"free_trial_days": 7} — faqat shundan keyin ro'yxatdan o'tganlarga ta'sir qiladi.
+    """
+    permission_classes = [IsAdminRole]
+
+    def get(self, request):
+        return Response(_trial_json(BillingSetting.get_solo()))
+
+    def patch(self, request):
+        raw = request.data.get("free_trial_days")
+        try:
+            days = int(raw)
+        except (TypeError, ValueError):
+            days = -1
+        if isinstance(raw, bool) or not 0 <= days <= TRIAL_DAYS_MAX:
+            return Response({"detail": f"Kunlar soni 0 dan {TRIAL_DAYS_MAX} gacha butun son bo'lsin"},
+                            status=status.HTTP_400_BAD_REQUEST)
+        s = BillingSetting.get_solo()
+        s.free_trial_days = days
+        s.save(update_fields=["free_trial_days", "updated_at"])
+        return Response(_trial_json(s))
