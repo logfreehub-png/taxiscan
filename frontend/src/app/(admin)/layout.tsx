@@ -22,12 +22,14 @@ import {
   UserCog,
   MapPinned,
   UserPlus,
+  MapPinOff,
 } from "lucide-react";
 import { useTheme } from "@/lib/theme";
 
 const NAV = [
   { href: "/admin/dashboard", label: "Dashboard", icon: LayoutDashboard },
   { href: "/admin/regions", label: "Rayonlar / Talab", icon: Radar },
+  { href: "/admin/provinces", label: "Viloyatlar", icon: MapPinOff },
   { href: "/admin/notifications", label: "Xabarlar", icon: Bell },
   { href: "/admin/promo", label: "Promo-kodlar", icon: Ticket },
   { href: "/admin/users", label: "Yo'lovchilar", icon: Users },

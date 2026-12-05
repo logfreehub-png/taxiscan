@@ -15,6 +15,7 @@ import { Ionicons } from "@expo/vector-icons";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useAuth } from "@/store/auth";
 import { useTheme } from "@/theme";
+import { useKeyboardAware } from "@/lib/useKeyboardAware";
 import { useI18n } from "@/i18n";
 import { Logo } from "@/components/ui/Header";
 import { Field, PhoneField } from "@/components/ui/Input";
@@ -29,6 +30,7 @@ export default function LoginScreen() {
   const setUser = useAuth((s) => s.setUser);
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
+  const kb = useKeyboardAware();
   const { t } = useI18n();
 
   const [phone, setPhone] = useState("+998");
@@ -80,9 +82,12 @@ export default function LoginScreen() {
       </View>
 
       <ScrollView
+        ref={kb.scrollRef}
+        onScroll={kb.onScroll}
+        scrollEventThrottle={kb.scrollEventThrottle}
         contentContainerStyle={[
           styles.scrollContent,
-          { paddingBottom: insets.bottom + 24 },
+          { paddingBottom: insets.bottom + 24 + kb.kbHeight },
         ]}
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="on-drag"

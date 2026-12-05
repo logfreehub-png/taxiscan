@@ -1,6 +1,14 @@
 from django import forms
 from django.contrib import admin
-from .models import TaxiService, Region, PriceEstimate, FavoriteRoute, SiteSetting, LiveYandexQuote
+from .models import (TaxiService, Region, PriceEstimate, FavoriteRoute, SiteSetting,
+                     LiveYandexQuote, Province)
+
+
+@admin.register(Province)
+class ProvinceAdmin(admin.ModelAdmin):
+    list_display = ("name", "slug", "is_open", "updated_at")
+    list_editable = ("is_open",)
+    readonly_fields = ("slug", "updated_at")
 
 
 @admin.register(TaxiService)

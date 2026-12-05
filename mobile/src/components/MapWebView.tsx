@@ -341,7 +341,12 @@ ${pinHtml}
     // Surish boshlandi — RN tomonda pin ko'tariladi, narx pufakchasi yuklanish holatiga o'tadi
     map.on('movestart', function(){ post({ type: 'movestart' }); });
     var lastLat = null, lastLng = null, emitTimer = null;
+    // Barmoq ekranda turganda markaz yuborilmaydi — aks holda qizil zonaga tushgan pin
+    // foydalanuvchi hali surayotganda qaytarib yuborilardi. Barmoq uzilgach yuboriladi.
+    var touching = 0, pendingEmit = false;
     var emit = function(){
+      if (touching > 0) { pendingEmit = true; return; }
+      pendingEmit = false;
       var ctr = map.getCenter();
       if (lastLat !== null) {
         var dLat = Math.abs(ctr.lat - lastLat);
@@ -356,6 +361,15 @@ ${pinHtml}
       emitTimer = setTimeout(emit, 250);
     };
     map.on('moveend', debouncedEmit);
+    var mapEl = map.getContainer();
+    var onTouch = function(e){ touching = e.touches ? e.touches.length : 0; };
+    var onRelease = function(e){
+      touching = e.touches ? e.touches.length : 0;
+      if (touching === 0 && pendingEmit) debouncedEmit();
+    };
+    mapEl.addEventListener('touchstart', onTouch, { passive: true, capture: true });
+    mapEl.addEventListener('touchend', onRelease, { passive: true, capture: true });
+    mapEl.addEventListener('touchcancel', onRelease, { passive: true, capture: true });
     setTimeout(emit, 300);
   }
 

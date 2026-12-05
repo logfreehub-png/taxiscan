@@ -5,6 +5,7 @@ yoki sekin bo'lsa None qaytadi va o'sha brend narxi formula bilan hisoblanadi.
 """
 import hashlib
 import logging
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import requests
@@ -57,9 +58,25 @@ PROVIDERS = {
 }
 
 # Oraliq to'xtashli marshrutni (A → B → C) telefonga yubora oladigan providerlar.
-# WB deeplinki `dst1=lat,lon&dst2=...` ni qabul qiladi; Yandex'da deeplink A→B,
-# qolgan nuqtalar ilovadagi «Add stop» orqali qo'shiladi. Uklon manzilni qo'lda yozadi.
-STOPS_PROVIDERS = {"wb", "yandex"}
+# WB deeplinki `dst1=lat,lon&dst2=...` ni qabul qiladi; Yandex va Uklon'da deeplink
+# A→B, qolgan nuqtalar ilova ichida («Add stop» / «Add drop-off point») qo'shiladi.
+STOPS_PROVIDERS = {"wb", "yandex", "uklon"}
+
+
+def deeplink_with_stops(template: str, stops) -> str:
+    """Ilovani ochish havolasiga oraliq nuqtalarni (A → B → C) qo'shadi.
+
+    WB: `wb-taxi://ride?from=A&to=C&dst1=B` — ilova "2 addresses" bilan ochiladi
+    (probe'da tekshirilgan). Yandex `route` va Uklon `geo:` deeplinklarida oraliq
+    nuqta parametri yo'q (ilova kodidan tekshirilgan) — ular o'zgarmaydi.
+    """
+    if not template or not stops:
+        return template
+    if template.startswith("wb-taxi://"):
+        pts = [(s["lat"], s["lng"]) if isinstance(s, dict) else tuple(s) for s in stops]
+        return template + "".join(
+            f"&dst{i}={lat:.6f},{lng:.6f}" for i, (lat, lng) in enumerate(pts, start=1))
+    return template
 
 
 def is_enabled(provider: str = "yandex") -> bool:
@@ -146,12 +163,15 @@ def _quote_key(searcher_key, start_lat, start_lng, end_lat, end_lng, provider,
         f"{provider}|{searcher_key or ''}|{route}".encode()).hexdigest()
 
 
-def _fetch_and_cache(key, start_lat, start_lng, end_lat, end_lng, provider, stops=None):
+def _fetch_and_cache(key, start_lat, start_lng, end_lat, end_lng, provider, stops=None,
+                     keep_old=False):
     quote = fetch_quote(start_lat, start_lng, end_lat, end_lng, provider, stops)
     if quote:
+        quote["_cached_at"] = time.time()
         cache.set(key, quote, settings.YANDEX_LIVE_REUSE_SECONDS)
-    else:
+    elif not keep_old:
         cache.set(key, "fail", settings.YANDEX_LIVE_FAIL_SECONDS)
+    # keep_old: fon yangilanishi muvaffaqiyatsiz — eski (lekin real) narx qoladi
     return quote
 
 
@@ -161,14 +181,22 @@ def _fetch_and_cache(key, start_lat, start_lng, end_lat, end_lng, provider, stop
 _bg_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="live-quote")
 
 
-def _bg_fetch(key, start_lat, start_lng, end_lat, end_lng, provider, stops=None):
+def _bg_fetch(key, start_lat, start_lng, end_lat, end_lng, provider, stops=None,
+              keep_old=False):
+    quote = None
     try:
-        _fetch_and_cache(key, start_lat, start_lng, end_lat, end_lng, provider, stops)
+        quote = _fetch_and_cache(key, start_lat, start_lng, end_lat, end_lng, provider, stops,
+                                 keep_old)
     except Exception:
         logger.exception("Live %s fon so'rovi yiqildi", provider)
-        cache.set(key, "fail", settings.YANDEX_LIVE_FAIL_SECONDS)
+        if not keep_old:
+            cache.set(key, "fail", settings.YANDEX_LIVE_FAIL_SECONDS)
     finally:
-        cache.delete(key + ":run")
+        if keep_old and not quote:
+            # Yangilash o'xshamadi — eski narx qoladi, keyingi urinish FAIL_SECONDS dan keyin
+            cache.set(key + ":run", 1, settings.YANDEX_LIVE_FAIL_SECONDS)
+        else:
+            cache.delete(key + ":run")
 
 
 def peek_or_start(searcher_key, start_lat, start_lng, end_lat, end_lng,
@@ -186,10 +214,18 @@ def peek_or_start(searcher_key, start_lat, start_lng, end_lat, end_lng,
     hit = cache.get(key)
     if hit == "fail":
         return None, "failed"
-    if hit:
-        return hit, "ready"
     http_timeout = (settings.UKLON_LIVE_HTTP_TIMEOUT if provider == "uklon"
                     else settings.YANDEX_LIVE_HTTP_TIMEOUT)
+    if hit:
+        # Narx bor, lekin YANDEX_LIVE_REFRESH_SECONDS dan eski — foydalanuvchiga
+        # shu narx ko'rsatib turiladi, fonda yangisi o'lchanadi (ekran bo'sh qolmaydi,
+        # narx esa 10 daqiqa qotib turmaydi).
+        age = time.time() - float(hit.get("_cached_at") or 0)
+        if age > settings.YANDEX_LIVE_REFRESH_SECONDS and cache.add(
+                key + ":run", 1, int(http_timeout) + 30):
+            _bg_pool.submit(_bg_fetch, key, start_lat, start_lng, end_lat, end_lng, provider,
+                            stops, True)
+        return hit, "ready"
     if cache.add(key + ":run", 1, int(http_timeout) + 30):
         _bg_pool.submit(_bg_fetch, key, start_lat, start_lng, end_lat, end_lng, provider, stops)
     return None, "pending"

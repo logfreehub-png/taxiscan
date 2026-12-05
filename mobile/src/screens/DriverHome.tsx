@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { View, Text, StyleSheet, Pressable, ScrollView, ActivityIndicator } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
+import { checkServiceArea } from "@/lib/serviceArea";
 import * as Location from "expo-location";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useTheme } from "@/theme";
@@ -88,6 +89,7 @@ export function DriverHome() {
         if (perm.status === "granted") {
           const pos = await Location.getCurrentPositionAsync({});
           const loc = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+          checkServiceArea(loc.lat, loc.lng);
           setMyLoc(loc);
           load(loc.lat, loc.lng);
           return;

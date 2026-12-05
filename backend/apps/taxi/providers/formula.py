@@ -211,11 +211,13 @@ def _service_demand_mult(service_code: str, base_hour: float, now: datetime = No
 
 
 # === WB Taxi tungi tarifi ==================================================
-# Real kuzatuv: WB Taxi 22:40 dan 00:20 gacha narxni 2.2 barobar oshiradi
-# (brendning o'z tungi tarifi). Bu BOSHQA brendlarga tegishli EMAS — ular
-# tunda odatdagi past talab koeffitsientida qoladi.
+# ESKI: 22:40–00:20 oralig'ida WB narxi 2.2 barobar oshirilardi. Telefonlar o'lchagan
+# real narxlar buni tasdiqlamadi (2026-12-05, 696 juft o'lchov, bir marshrut ±10 daq):
+# WB/Yandex mediana — kunduz 0.93, 21:00–22:40 0.88, 22:40–00:20 1.00. Natijada
+# kechasi "Boshlang'ich tariflar"da WB ~2 barobar qimmat ko'rinardi. Endi 1.0;
+# kelajakda real tungi tarif paydo bo'lsa — shu qiymatni o'zgartiring.
 WB_NIGHT_BRAND = "wb_taxi"
-WB_NIGHT_MULT = 2.2
+WB_NIGHT_MULT = 1.0
 _WB_NIGHT_START_MIN = 22 * 60 + 40   # 22:40
 _WB_NIGHT_END_MIN = 20               # 00:20
 

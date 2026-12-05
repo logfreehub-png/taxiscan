@@ -13,9 +13,22 @@ export interface GeoIntentState {
   clearPendingDestination: () => void;
 }
 
+// Bitta havola ikki yo'l bilan keladi (app/+native-intent.tsx va _layout dagi
+// Linking listener) — bir xil nuqta 5 s ichida qayta qo'yilmaydi
+let lastKey = "";
+let lastAt = 0;
+
 export const useGeoIntentStore = create<GeoIntentState>((set) => ({
   pendingDestination: null,
-  setPendingDestination: (loc) => set({ pendingDestination: loc }),
+  setPendingDestination: (loc) => {
+    if (loc) {
+      const key = `${loc.lat.toFixed(6)},${loc.lng.toFixed(6)}`;
+      if (key === lastKey && Date.now() - lastAt < 5000) return;
+      lastKey = key;
+      lastAt = Date.now();
+    }
+    set({ pendingDestination: loc });
+  },
   clearPendingDestination: () => set({ pendingDestination: null }),
 }));
 

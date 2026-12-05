@@ -25,6 +25,7 @@ const { width: SCREEN_WIDTH } = Dimensions.get("window");
  * faqat foydalanuvchi ma'lumotlari va bo'limlarga o'tish.
  */
 import { useI18n } from "@/i18n";
+import { currentAppVersion } from "@/components/ForceUpdateGate";
 
 export function AppDrawer({
   visible,
@@ -187,7 +188,7 @@ export function AppDrawer({
             </Pressable>
           </View>
 
-          <Text style={[styles.footer, { color: textMuted }]}>TaxiScan {t("nav.version")} · Toshkent</Text>
+          <Text style={[styles.footer, { color: textMuted }]}>TaxiScan {t("nav.version", { version: currentAppVersion() })} · Toshkent</Text>
         </View>
     </AnimatedModal>
   );

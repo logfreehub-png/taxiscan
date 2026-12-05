@@ -14,6 +14,7 @@ import { Ionicons } from "@expo/vector-icons";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useTheme, radius } from "@/theme";
 import { useI18n } from "@/i18n";
+import { useKeyboardAware } from "@/lib/useKeyboardAware";
 import { Logo } from "@/components/ui/Header";
 import { Field, PhoneField } from "@/components/ui/Input";
 import { Button } from "@/components/ui/Button";
@@ -26,6 +27,7 @@ export default function RegisterScreen() {
   const router = useRouter();
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
+  const kb = useKeyboardAware();
   const { t } = useI18n();
 
   const [step, setStep] = useState<"phone" | "verify" | "password">("phone");
@@ -141,9 +143,12 @@ export default function RegisterScreen() {
       </View>
 
       <ScrollView
+        ref={kb.scrollRef}
+        onScroll={kb.onScroll}
+        scrollEventThrottle={kb.scrollEventThrottle}
         contentContainerStyle={[
           styles.scrollContent,
-          { paddingBottom: insets.bottom + 24 },
+          { paddingBottom: insets.bottom + 24 + kb.kbHeight },
         ]}
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="on-drag"

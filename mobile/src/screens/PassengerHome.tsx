@@ -13,6 +13,7 @@ import {
 import { Ionicons } from "@expo/vector-icons";
 import { useRouter } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { checkServiceArea } from "@/lib/serviceArea";
 import * as Location from "expo-location";
 import { useTheme } from "@/theme";
 import { shadow } from "@/theme/shadow";
@@ -34,7 +35,7 @@ import { useIsPremium, canSearchToday, markSearchUsed, isFreeVisibleIndex } from
 import { PaywallSheet } from "@/components/PaywallSheet";
 import { useI18n } from "@/i18n";
 import { useGeoIntentStore } from "@/lib/geoIntent";
-import { useCoverageZones, snapToServiceArea, cityAt, cityAround, sameCity } from "@/lib/coverageZones";
+import { useCoverageZones, snapToServiceArea, cityAt, cityAround, sameCity, isInServiceArea } from "@/lib/coverageZones";
 import { showAlert } from "@/components/ui/AppAlert";
 import { FadeIn, PulseOnChange, RateRowsSkeleton } from "@/components/ui/motion";
 import { BrandSplashOverlay } from "@/components/BrandSplash";
@@ -173,6 +174,27 @@ export function PassengerHome() {
     return { seq: ++estimateSeq.current, signal: ctrl.signal };
   };
   const isLatestEstimate = (seq: number) => seq === estimateSeq.current;
+  // Manzil o'zgardi — narx AVTOMATIK hisoblanmaydi. Eski marshrut natijasi va
+  // ketayotgan so'rov bekor qilinadi, "Narxlarni taqqoslash" tugmasi chiqadi.
+  // Narx faqat shu tugma bosilganda so'raladi (telefonlar keraksiz band bo'lmaydi).
+  const invalidateRoute = (newStart?: { lat: number; lng: number } | null) => {
+    estimateCtrl.current?.abort();
+    estimateSeq.current += 1;
+    estimateInFlight.current = false;
+    if (pendingPollTimer.current) clearTimeout(pendingPollTimer.current);
+    pendingPollTimer.current = null;
+    setLoading(false);
+    setError(null);
+    setCalculated(false);
+    setWaitingLive(false);
+    routeRatesShown.current = false;
+    setData(null); // eski marshrut narxi tarif almashganda qaytib chiqmasin
+    // Kartada eski marshrut narxi qolmasin — joriy A bo'yicha boshlang'ich tariflar
+    const a = newStart ?? stateRef.current.start;
+    if (a && a.lat !== 0 && a.lng !== 0) {
+      fetchQuickLocalRates(a.lat, a.lng);
+    }
+  };
   const endEstimate = (seq: number) => {
     if (isLatestEstimate(seq)) estimateInFlight.current = false;
   };
@@ -202,6 +224,8 @@ export function PassengerHome() {
         }
 
         if (pos) {
+          // Admin yopgan viloyatda bo'lsa — ServiceAreaGate "tez kunlarda" ekranini ochadi
+          checkServiceArea(pos.coords.latitude, pos.coords.longitude);
           // GPS qizil zonada bo'lsa — A nuqta eng yaqin ishlaydigan joyga qo'yiladi
           // (foydalanuvchi nuqtasi esa haqiqiy joyida ko'rinadi)
           const fix = snapToServiceArea(coverageZones, pos.coords.latitude, pos.coords.longitude);
@@ -220,14 +244,8 @@ export function PassengerHome() {
           mapRef.current?.recenter(lat, lng, 16);
           await fetchQuickLocalRates(lat, lng);
 
-          // Agar B nuqta allaqachon mavjud bo'lsa (masalan Telegram orqali kelgan bo'lsa)
-          setDestinations((prev) => {
-            const hasValidB = prev.some((d) => d.lat !== 0 && d.lng !== 0);
-            if (hasValidB) {
-              calculateRoutePrices(tier, prev, currentPos);
-            }
-            return prev;
-          });
+          // B nuqta allaqachon bo'lsa ham narx avtomatik hisoblanmaydi —
+          // foydalanuvchi "Narxlarni taqqoslash" ni bosadi
         }
       }
     } catch {
@@ -257,8 +275,11 @@ export function PassengerHome() {
 
     // Faqat serverdan kelgan real narx. Narxi kelmagan brend kartaga chiqmaydi
     // (ESKI: 10 000–15 000 so'mlik o'ylab topilgan narx qo'yilardi)
+    // "Boshlang'ich tariflar" — har brendning Start (econom) narxi. ESKI: kodida brend nomi
+    // bor birinchi natija olinardi — tartib o'zgarsa Comfort/Business narxi chiqib qolardi
     const getPrice = (pattern: string): number | null => {
-      const item = (r.results || []).find((x) => x.service.code.toLowerCase().includes(pattern));
+      const mine = (r.results || []).filter((x) => x.service.code.toLowerCase().includes(pattern));
+      const item = mine.find((x) => x.service.tier === "econom") || null;
       return item?.price_uzs ? item.price_uzs : null;
     };
 
@@ -278,12 +299,13 @@ export function PassengerHome() {
   // Xarita markazi o'zgarganda A nuqta manzilini yangilash (Yandex kabi — darhol, tasdiqsiz)
   const quickRatesTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const onMapCenterChange = async (lat: number, lng: number) => {
-    // Pin qizil zonaga tushsa — xaritani eng yaqin ishlaydigan joyga qaytaramiz;
-    // qaytgandan keyin bu funksiya yangi (to'g'ri) markaz bilan qayta chaqiriladi
-    const fix = snapToServiceArea(coverageZones, lat, lng);
-    if (fix) {
-      mapRef.current?.recenter(fix.lat, fix.lng);
-      return;
+    // Pin qizil zonaga tushsa — xaritani foydalanuvchi GPS'i turgan joyga qaytaramiz
+    // (GPS yo'q bo'lsa — eng yaqin ishlaydigan joyga); qaytgandan keyin bu funksiya
+    // yangi (to'g'ri) markaz bilan qayta chaqiriladi
+    if (!isInServiceArea(coverageZones, lat, lng)) {
+      const fix = homePoint() ?? snapToServiceArea(coverageZones, lat, lng);
+      if (fix) mapRef.current?.recenter(fix.lat, fix.lng);
+      return; // qizil zonadagi nuqta A bo'lmaydi
     }
     // "Boshlang'ich tariflar" ham yangi joy bo'yicha yangilanadi
     if (quickRatesTimer.current) clearTimeout(quickRatesTimer.current);
@@ -326,9 +348,7 @@ export function PassengerHome() {
     }
     const updated = destinations.filter((_, i) => i !== index);
     setDestinations(updated);
-    if (calculated) {
-      calculateRoutePrices(tier, updated, start);
-    }
+    if (calculated) invalidateRoute();
   };
 
   // "Narxni bilish" tugmasi bosilganda marshrut bo'yicha narxni hisoblash (A -> B -> C -> D...)
@@ -417,6 +437,12 @@ export function PassengerHome() {
       buttons: [{ text: "Tushunarli" }],
     });
   const isValidPoint = (d: AddressValue) => d.lat !== 0 && d.lng !== 0;
+  // Qizil zonaga tushgan A qaytariladigan joy: GPS (o'zi qizil zonada bo'lsa — eng yaqin oq joy)
+  const homePoint = (): { lat: number; lng: number } | null => {
+    if (!userLocation) return null;
+    if (isInServiceArea(coverageZones, userLocation.lat, userLocation.lng)) return userLocation;
+    return snapToServiceArea(coverageZones, userLocation.lat, userLocation.lng);
+  };
   // Shahar ichidagi qizil zonaga (masalan Chorsu bozori) tushgan manzil rad etilmaydi —
   // zona yonidagi eng yaqin ruxsat etilgan joyga suriladi, nomi saqlanadi
   const nudgeOutOfRedZone = (v: AddressValue): AddressValue => {
@@ -440,7 +466,15 @@ export function PassengerHome() {
     }
     const selectedVal = nudgeOutOfRedZone(picked);
 
-    // A va B ikkalasi kiritilishi bilan marshrut o'zi tuziladi ("Taqqoslash" bosish shart emas)
+    // Qidiruvdan qizil zonadagi A tanlansa — qabul qilinmaydi, xarita GPS joyiga qaytadi
+    if (activePickerIndex === "start" && !isInServiceArea(coverageZones, selectedVal.lat, selectedVal.lng)) {
+      const home = homePoint();
+      if (home) mapRef.current?.recenter(home.lat, home.lng);
+      setPickerModalOpen(false);
+      return;
+    }
+
+    // Manzil tanlanadi, lekin narx faqat "Narxlarni taqqoslash" bosilganda so'raladi
     if (activePickerIndex === "start") {
       setStart(selectedVal);
       // A boshqa viloyatga o'tdi — eski B'lar endi yaroqsiz (useEffect tozalaydi), hisoblamaymiz
@@ -448,9 +482,7 @@ export function PassengerHome() {
         setPickerModalOpen(false);
         return;
       }
-      if (calculated || hasValidDestination(destinations)) {
-        calculateRoutePrices(tier, destinations, selectedVal);
-      }
+      invalidateRoute(selectedVal);
     } else {
       if (start && isValidPoint(start) && !sameCity(coverageZones, start, selectedVal)) {
         warnOtherCity(start);
@@ -459,9 +491,7 @@ export function PassengerHome() {
       const updated = [...destinations];
       updated[Number(activePickerIndex)] = selectedVal;
       setDestinations(updated);
-      if (hasValidDestination(updated)) {
-        calculateRoutePrices(tier, updated, start);
-      }
+      invalidateRoute();
     }
     setPickerModalOpen(false);
   };
@@ -724,9 +754,19 @@ export function PassengerHome() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [start, coverageZones]);
 
-  // Telegram yoki boshqa ilovalardan (geo: yoki link) ulashilgan lokatsiya kelganda B nuqta sifatida o'rnatish
+  // Telegram yoki boshqa ilovalardan (geo: yoki link) ulashilgan lokatsiya kelganda B nuqta sifatida o'rnatish.
+  // Ilova lokatsiya bilan noldan ochilganda xizmat hududlari hali yuklanmagan bo'ladi:
+  // ESKI: B darhol qo'yilardi, qizil zonadagi nuqta (masalan Chorsu) surilmasdi va
+  // hududlar kelgach "boshqa viloyat" deb o'chirilardi. Endi hududlar kutiladi (≤4 s).
+  const [geoZonesWaitOver, setGeoZonesWaitOver] = useState(false);
+  useEffect(() => {
+    if (!pendingDestination || coverageZones.length || geoZonesWaitOver) return;
+    const t = setTimeout(() => setGeoZonesWaitOver(true), 4000);
+    return () => clearTimeout(t);
+  }, [pendingDestination, coverageZones.length, geoZonesWaitOver]);
   useEffect(() => {
     if (!pendingDestination) return;
+    if (!coverageZones.length && !geoZonesWaitOver) return;
     const { label } = pendingDestination;
     // Shahar ichidagi qizil zonaga tushsa — yonidagi ruxsat etilgan joyga suriladi
     const { lat, lng } = nudgeOutOfRedZone({ label: label || "", ...pendingDestination });
@@ -755,11 +795,9 @@ export function PassengerHome() {
       })
       .catch(() => { });
 
-    // Agar A nuqta (start) mavjud bo'lsa, darhol barcha taksi narxlarini taqqoslaymiz!
-    if (start && start.lat !== 0 && start.lng !== 0) {
-      calculateRoutePrices(tier, nextDests, start);
-    }
-  }, [pendingDestination, start, tier]);
+    // Narx avtomatik so'ralmaydi — "Narxlarni taqqoslash" tugmasi kutiladi
+    invalidateRoute();
+  }, [pendingDestination, start, tier, coverageZones.length, geoZonesWaitOver]);
 
   // Tarif o'zgarganda narxlarni yangilash (Start, Comfort, Comfort+, Biznes)
   const handleSelectTarif = (selectedTier: Tier) => {
@@ -810,19 +848,67 @@ export function PassengerHome() {
       deeplink_template: match?.service.deeplink_template || "",
     };
 
-    const s = { lat: start.lat, lng: start.lng };
+    // label — Uklon havolasida A/B manzil nomi sifatida ko'rinadi
+    const s = { lat: start.lat, lng: start.lng, label: start.label };
     const validDest = destinations.filter((d) => d.lat !== 0 && d.lng !== 0);
     const last = validDest[validDest.length - 1];
-    const e = last ? { lat: last.lat, lng: last.lng } : null;
-    openTaxiApp(service, s, e);
+    const e = last ? { lat: last.lat, lng: last.lng, label: last.label } : null;
+    // Oraliq manzillar (A → B → C dagi B): WB'ga deeplink orqali uzatiladi,
+    // Yandex/Uklon uchun foydalanuvchiga ilovada qo'shish eslatiladi
+    const stops = validDest.slice(0, -1).map((d) => ({ lat: d.lat, lng: d.lng, label: d.label }));
+    openTaxiApp(service, s, e, stops);
   };
 
   // Kartada ko'rsatiladigan barcha nuqtalar (A, B, C...)
+  // Narx so'ralmasdan oldin ham marshrut ko'rinadi: A va kamida bitta manzil tanlansa,
+  // har bir oraliq (A→B, B→C...) yo'li /taxi/route-preview/ dan olinadi (telefon
+  // probe'si chaqirilmaydi). ESKI: chiziq faqat "Narxlarni taqqoslash" dan keyin chiqardi.
+  const [previewCoords, setPreviewCoords] = useState<[number, number][] | null>(null);
+  const previewSeq = useRef(0);
+  const previewKey = [start, ...destinations]
+    .filter((p): p is AddressValue => !!p && isValidPoint(p))
+    .map((p) => `${p.lat.toFixed(6)},${p.lng.toFixed(6)}`)
+    .join("|");
+  useEffect(() => {
+    const seq = ++previewSeq.current;
+    const pts = previewKey ? previewKey.split("|").map((x) => x.split(",").map(Number)) : [];
+    if (calculated || !start || !isValidPoint(start) || pts.length < 2) {
+      setPreviewCoords(null);
+      return;
+    }
+    const straight = pts.map(([lat, lng]) => [lat, lng] as [number, number]);
+    const t = setTimeout(async () => {
+      try {
+        const legs = await Promise.all(
+          pts.slice(1).map(([lat, lng], i) =>
+            apiPost<{ geometry?: { coordinates?: [number, number][] } }>(
+              "/taxi/route-preview/",
+              { start_lat: pts[i][0], start_lng: pts[i][1], end_lat: lat, end_lng: lng, tier },
+              { auth: false, timeoutMs: 15_000 }
+            )
+          )
+        );
+        if (seq !== previewSeq.current) return;
+        const coords = legs.flatMap((l) =>
+          (l.geometry?.coordinates || []).map(([x, y]) => [y, x] as [number, number])
+        );
+        setPreviewCoords(coords.length > 1 ? coords : straight);
+      } catch {
+        // Yo'l topilmadi / tarmoq xatosi — nuqtalar to'g'ri chiziq bilan ulanadi
+        if (seq === previewSeq.current) setPreviewCoords(straight);
+      }
+    }, 250);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [calculated, previewKey]);
+  // Xarita marshrut ko'rinishida (A marker, chiziq, "O'zgartirish" pufakchalari)
+  const routeShown = calculated || !!previewCoords;
+
   const mapMarkers: MapMarker[] = useMemo(() => {
     const list: MapMarker[] = [];
-    // Marshrut hisoblanmaguncha A — xarita markazidagi qo'zg'almas pin (Yandex kabi):
+    // Marshrut ko'rinmaguncha A — xarita markazidagi qo'zg'almas pin (Yandex kabi):
     // xarita surilsa A real vaqtda yangilanadi. Marker qilib chizilmaydi.
-    if (calculated && start && start.lat) {
+    if (routeShown && start && start.lat) {
       list.push({ lat: start.lat, lng: start.lng, label: "A", type: "start" });
     }
     destinations.forEach((d, i) => {
@@ -836,11 +922,13 @@ export function PassengerHome() {
       }
     });
     return list;
-  }, [calculated, start, destinations]);
+  }, [routeShown, start, destinations]);
 
   // Backend OSRM dan qaytgan haqiqiy ko'cha geometriyasi yo'llari (1-yo'l, 2-yo'l...)
   const mapRoutes: MapRoute[] = useMemo(() => {
-    if (!data || !calculated) return [];
+    if (!calculated || !data) {
+      return previewCoords ? [{ id: 1, coords: previewCoords, color: "#FFCC00", selected: true }] : [];
+    }
     // Bepul foydalanuvchi xaritada faqat 1 ta yo'lni ko'radi
     const rts = isPremium ? data.routes || [] : (data.routes || []).slice(0, 1);
     if (rts.length > 0) {
@@ -860,7 +948,7 @@ export function PassengerHome() {
       }];
     }
     return [];
-  }, [data, calculated, selectedRouteIndex, isDark, isPremium]);
+  }, [data, calculated, previewCoords, selectedRouteIndex, isDark, isPremium]);
 
   const totalInputRows = 1 + destinations.length;
   const isScrollable = totalInputRows > 3;
@@ -889,7 +977,7 @@ export function PassengerHome() {
       {/* 1. TO'LIQ EKRANLI KUN / TUN XARITA FONI */}
       <MapWebView
         ref={mapRef}
-        mode={calculated ? "route" : "picker"}
+        mode={routeShown ? "route" : "picker"}
         isDark={isDark}
         center={start ? { lat: start.lat, lng: start.lng } : undefined}
         userLoc={userLocation}
@@ -897,7 +985,7 @@ export function PassengerHome() {
         markers={mapMarkers}
         routes={mapRoutes}
         restricted={coverageZones}
-        onEditPoint={calculated ? openPointEditor : undefined}
+        onEditPoint={routeShown ? openPointEditor : undefined}
         style={StyleSheet.absoluteFillObject}
       />
 
@@ -1246,12 +1334,12 @@ export function PassengerHome() {
               addRecentAddress(v);
               if (target === "start") {
                 setStart(v);
-                calculateRoutePrices(tier, destinations, v);
+                invalidateRoute(v);
               } else {
                 const updated = [...destinations];
                 updated[target] = v;
                 setDestinations(updated);
-                calculateRoutePrices(tier, updated, start);
+                invalidateRoute();
               }
             }}
           />
@@ -1270,11 +1358,12 @@ export function PassengerHome() {
         initial={activePickerIndex === "start" ? start : destinations[Number(activePickerIndex)] || null}
         onPick={applyPickedAddress}
         restrictCity={destinationCityLimit}
+        homePoint={activePickerIndex === "start" ? homePoint() : null}
         onClose={() => {
           setMapPickerOpen(false);
-          // Xaritada manzil o'zgargan bo'lsa — narxlar yopilganda bir marta yangilanadi
-          if (pickerChanged.current && (calculated || hasValidDestination(destinations))) {
-            calculateRoutePrices(tier, destinations, start);
+          // Xaritada manzil o'zgargan bo'lsa — eski narx tozalanadi, tugma kutiladi
+          if (pickerChanged.current) {
+            invalidateRoute(activePickerIndex === "start" ? start : null);
           }
           pickerChanged.current = false;
         }}

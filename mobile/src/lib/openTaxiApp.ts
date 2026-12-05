@@ -1,7 +1,10 @@
 import { Alert, Linking, Platform } from "react-native";
+import * as IntentLauncher from "expo-intent-launcher";
 import type { ServiceInfo } from "@/lib/api/types";
 
-export type LatLng = { lat: number; lng: number };
+export type LatLng = { lat: number; lng: number; label?: string };
+/** Oraliq manzil (A → B → C dagi B) — nomi foydalanuvchiga ko'rsatish uchun */
+export type StopPoint = LatLng & { label?: string };
 
 // Bizdagi tarif kodi -> Yandex'ning ichki tarif (level) slug'i
 const YANDEX_LEVEL: Record<string, string> = {
@@ -13,10 +16,26 @@ const YANDEX_LEVEL: Record<string, string> = {
 
 interface BrandConfig {
   name: string;
-  deeplinks: (s: LatLng, e: LatLng | null, tier?: string) => string[];
+  deeplinks: (s: LatLng, e: LatLng | null, tier?: string, stops?: StopPoint[]) => string[];
+  /** Deeplink oraliq manzillarni qabul qiladimi (WB: dst1=, dst2=...) */
+  supportsStops?: boolean;
+  /** Android: birinchi deeplink shu activity'ga aniq intent bilan yuboriladi (Uklon) */
+  androidIntent?: { pkg: string; activity: string };
   androidPackages: string[];
   iosAppId?: string;
   website?: string;
+}
+
+/** Uklon "rideRequest" havolasi: A (pickup) va B (dropoff) koordinata + manzil nomi bilan */
+function uklonRideUrl(s: LatLng, e: LatLng): string {
+  const pt = (p: LatLng) => `${p.lat.toFixed(6)}`;
+  const ln = (p: LatLng) => `${p.lng.toFixed(6)}`;
+  const addr = (p: LatLng) => encodeURIComponent(p.label || `${p.lat.toFixed(5)}, ${p.lng.toFixed(5)}`);
+  return (
+    `https://uklon.com.ua/ul?action=rideRequest` +
+    `&pickup[latitude]=${pt(s)}&pickup[longitude]=${ln(s)}&pickup[address]=${addr(s)}` +
+    `&dropoff[latitude]=${pt(e)}&dropoff[longitude]=${ln(e)}&dropoff[address]=${addr(e)}`
+  );
 }
 
 const BRANDS: Record<string, BrandConfig> = {
@@ -59,17 +78,16 @@ const BRANDS: Record<string, BrandConfig> = {
   },
   uklon: {
     name: "Uklon",
-    deeplinks: (s, e) => {
-      const q =
-        `start_lat=${s.lat}&start_lng=${s.lng}` +
-        (e ? `&end_lat=${e.lat}&end_lng=${e.lng}` : "");
-      return [
-        `uklon://route?${q}`,
-        `uklonpassenger://route?${q}`,
-        `uklon://`,
-        `uklonpassenger://`,
-      ];
-    },
+    // Uklon (ua.com.uklontaxi) A va B ni faqat "rideRequest" havolasi orqali qabul qiladi
+    // (ilova kodidan topilgan, telefonda tekshirilgan):
+    //   https://uklon.com.ua/ul?action=rideRequest&pickup[latitude]=..&pickup[longitude]=..
+    //     &pickup[address]=..&dropoff[latitude]=..&dropoff[longitude]=..&dropoff[address]=..
+    // ESKI: uklon:// / uklonpassenger:// (bunday sxema yo'q, ilova ochilmasdi), keyin
+    // geo:LAT,LON (faqat B; A doim telefon GPS'idan olinardi).
+    // Android'da tasdiqlangan app-link bo'lsa ham intent aniq activity'ga yuboriladi —
+    // brauzer ochilib qolmasligi uchun (androidIntent).
+    androidIntent: { pkg: "ua.com.uklontaxi", activity: "ua.com.uklontaxi.screen.start.StartActivity" },
+    deeplinks: (s, e) => (e ? [uklonRideUrl(s, e)] : []).concat([`uklonapp://`]),
     androidPackages: ["ua.com.uklontaxi", "ua.com.uklon"],
     iosAppId: "509015707",
     website: "https://uklon.uz",
@@ -96,11 +114,18 @@ const BRANDS: Record<string, BrandConfig> = {
   },
   wb_taxi: {
     name: "WB Taxi",
-    deeplinks: (s, e) => {
+    supportsStops: true,
+    deeplinks: (s, e, _tier, stops) => {
       const q =
         `start_lat=${s.lat}&start_lng=${s.lng}` +
         (e ? `&end_lat=${e.lat}&end_lng=${e.lng}` : "");
+      // WB ilovasining haqiqiy formati: from=lat,lon&to=lat,lon&dst1=lat,lon (oraliq)
+      const ride = e
+        ? `wb-taxi://ride?from=${s.lat},${s.lng}&to=${e.lat},${e.lng}` +
+          (stops || []).map((p, i) => `&dst${i + 1}=${p.lat},${p.lng}`).join("")
+        : "";
       return [
+        ...(ride ? [ride] : []),
         `wbtaxi://route?${q}`,
         `wbtaxi://`,
         `wb-taxi://`,
@@ -136,6 +161,24 @@ function brandKey(code: string): string {
  * Android 11+ da canOpenURL tekshirmasdan to'g'ridan-to'g'ri openURL chaqiriladi.
  * Chunki canOpenURL <queries> yo'qligi sababli o'rnatilgan ilovalarga ham false qaytaradi.
  */
+/**
+ * Android: VIEW intentini aniq activity'ga yuborish (tanlash oynasi / brauzersiz).
+ * expo-intent-launcher paketni faqat className bilan birga qo'llaydi. startActivityAsync
+ * ilova yopilguncha kutadi — shuning uchun faqat darhol xato (o'rnatilmagan) tekshiriladi.
+ */
+async function tryExplicitIntent(target: { pkg: string; activity: string }, url: string): Promise<boolean> {
+  if (Platform.OS !== "android") return false;
+  const started = IntentLauncher.startActivityAsync("android.intent.action.VIEW", {
+    data: url,
+    packageName: target.pkg,
+    className: target.activity,
+  }).then(
+    () => true,
+    () => false
+  );
+  return Promise.race([started, new Promise<boolean>((r) => setTimeout(() => r(true), 1200))]);
+}
+
 async function tryDirectOpen(url: string): Promise<boolean> {
   if (!url) return false;
   try {
@@ -149,10 +192,31 @@ async function tryDirectOpen(url: string): Promise<boolean> {
 export async function openTaxiApp(
   service: ServiceInfo,
   start: LatLng,
-  end: LatLng | null
+  end: LatLng | null,
+  stops: StopPoint[] = []
 ): Promise<void> {
   const key = brandKey(service.code || service.brand || service.name);
-  await openTaxiAppByCode(key, start, end, service.deeplink_template, (service as any).tier);
+  await openTaxiAppByCode(key, start, end, service.deeplink_template, (service as any).tier, stops);
+}
+
+/** Oraliq manzilni deeplink orqali uzata olmaydigan ilova uchun ogohlantirish.
+ *  Foydalanuvchi "Ochish" ni bossa true. */
+function confirmManualStops(brandName: string, stops: StopPoint[]): Promise<boolean> {
+  const names = stops
+    .map((p, i) => `${String.fromCharCode(66 + i)}: ${p.label || `${p.lat.toFixed(5)}, ${p.lng.toFixed(5)}`}`)
+    .join("\n");
+  return new Promise((resolve) =>
+    Alert.alert(
+      `${brandName}: oraliq manzil`,
+      `${brandName} ilovasi faqat oxirgi manzil bilan ochiladi. Oraliq manzilni ilovada ` +
+        `«+» (bekat qo'shish) tugmasi orqali qo'shing:\n\n${names}`,
+      [
+        { text: "Bekor qilish", style: "cancel", onPress: () => resolve(false) },
+        { text: "Ochish", onPress: () => resolve(true) },
+      ],
+      { cancelable: true, onDismiss: () => resolve(false) }
+    )
+  );
 }
 
 export async function openTaxiAppByCode(
@@ -160,17 +224,24 @@ export async function openTaxiAppByCode(
   start: LatLng,
   end: LatLng | null,
   customTemplate?: string,
-  tier?: string
+  tier?: string,
+  stops: StopPoint[] = []
 ): Promise<void> {
   const key = brandKey(code);
   const meta = BRANDS[key];
   if (!meta) return;
   const brandName = meta.name || code;
 
+  // Yandex / Uklon deeplinkida oraliq nuqta parametri yo'q (ilova kodidan tekshirilgan) —
+  // foydalanuvchiga B manzilni ilovada qo'shishni eslatamiz
+  if (stops.length > 0 && end && !meta.supportsStops) {
+    if (!(await confirmManualStops(brandName, stops))) return;
+  }
+
   const candidateUrls: string[] = [];
 
   // 1) Agar backend custom shablon bergan bo'lsa va u faqat shu brendga tegishli bo'lsa
-  if (customTemplate && !customTemplate.startsWith("http")) {
+  if (customTemplate && !/^https?:/i.test(customTemplate)) {
     let filled = customTemplate
       .replace("{start_lat}", String(start.lat))
       .replace("{start_lng}", String(start.lng));
@@ -179,6 +250,10 @@ export async function openTaxiAppByCode(
         .replace("{end_lat}", String(end.lat))
         .replace("{end_lng}", String(end.lng));
     }
+    // Eski backend shablonida oraliq nuqtalar bo'lmasa — WB uchun o'zimiz qo'shamiz
+    if (meta.supportsStops && stops.length > 0 && filled.startsWith("wb-taxi://") && !filled.includes("dst1=")) {
+      filled += stops.map((p, i) => `&dst${i + 1}=${p.lat},${p.lng}`).join("");
+    }
     if (!filled.includes("{end_")) {
       candidateUrls.push(filled);
     }
@@ -186,11 +261,19 @@ export async function openTaxiAppByCode(
 
   // 2) Faqat va faqat shu brendga tegishli deeplinklar
   if (meta.deeplinks) {
-    candidateUrls.push(...meta.deeplinks(start, end, tier));
+    candidateUrls.push(...meta.deeplinks(start, end, tier, stops));
   }
 
-  // 3) Har bir deeplinkni to'g'ridan-to'g'ri ochishga harakat qilamiz
+  // 3) Android: birinchi havola aniq activity'ga (Uklon) — eng ishonchli yo'l
+  if (meta.androidIntent && candidateUrls[0] && (await tryExplicitIntent(meta.androidIntent, candidateUrls[0]))) {
+    return;
+  }
+
+  // 4) Har bir deeplinkni to'g'ridan-to'g'ri ochishga harakat qilamiz.
+  // Android'da https havola (Uklon) aniq intent bilan ochilmagan bo'lsa ilova yo'q —
+  // uni brauzerda ochmaymiz, pastdagi "yuklab olish" taklifi chiqadi
   for (const url of candidateUrls) {
+    if (Platform.OS === "android" && meta.androidIntent && /^https?:/i.test(url)) continue;
     const success = await tryDirectOpen(url);
     if (success) {
       return;

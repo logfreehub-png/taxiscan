@@ -480,7 +480,10 @@ def aggregate_estimates(
                 "tier": service.tier,
                 "color": service.color,
                 "logo": service.logo.url if service.logo else None,
-                "deeplink_template": service.deeplink_template,
+                # A→B→C: oraliq nuqtalar shablonga yoziladi (mobil ilova faqat
+                # {start_*}/{end_*} ni to'ldiradi) — WB ilovasi ikkala manzil bilan ochiladi
+                "deeplink_template": live_yandex.deeplink_with_stops(
+                    service.deeplink_template, stops),
                 "website": service.website,
                 "base_fare_uzs": service.base_fare_uzs,
                 "per_km_uzs": service.per_km_uzs,
