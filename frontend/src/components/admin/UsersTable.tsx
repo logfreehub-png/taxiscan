@@ -7,8 +7,9 @@ import type { AdminUserListItem, PaginatedResponse } from "@/lib/api/types";
 import { Spinner } from "@/components/ui/Spinner";
 import { formatUzs } from "@/lib/format";
 import {
-  Search, ChevronLeft, ChevronRight, CheckCircle2, XCircle, Clock,
+  Search, ChevronLeft, ChevronRight, CheckCircle2, XCircle, Clock, UserPlus,
 } from "lucide-react";
+import { CreateUserForm } from "./CreateUserForm";
 
 function formatDuration(seconds: number) {
   if (!seconds) return "—";
@@ -53,6 +54,8 @@ export function UsersTable({ role }: { role: "passenger" | "driver" }) {
   const [filter, setFilter] = useState("all");
   const [sort, setSort] = useState("-date_joined");
   const [loading, setLoading] = useState(false);
+  const [showCreate, setShowCreate] = useState(false);
+  const [createdPhone, setCreatedPhone] = useState<string | null>(null);
 
   const load = async () => {
     setLoading(true);
@@ -86,6 +89,12 @@ export function UsersTable({ role }: { role: "passenger" | "driver" }) {
           {role === "driver" ? "Haydovchilar" : "Yo'lovchilar"}
           {data && <span className="text-ink-muted font-normal ml-2">({data.count})</span>}
         </h2>
+        <button
+          onClick={() => { setShowCreate((v) => !v); setCreatedPhone(null); }}
+          className="btn-primary !py-2 !text-sm flex items-center gap-1.5"
+        >
+          <UserPlus size={15} /> Ro&apos;yxatdan o&apos;tkazish
+        </button>
         <div className="relative ml-auto">
           <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-ink-muted" />
           <input
@@ -96,6 +105,24 @@ export function UsersTable({ role }: { role: "passenger" | "driver" }) {
           />
         </div>
       </div>
+
+      {showCreate && (
+        <CreateUserForm
+          role={role}
+          onClose={() => setShowCreate(false)}
+          onCreated={(p) => {
+            setShowCreate(false);
+            setCreatedPhone(p);
+            setPage(1);
+            load();
+          }}
+        />
+      )}
+      {createdPhone && (
+        <div className="px-4 py-2 border-b border-ink-line text-sm text-green-600">
+          {createdPhone} ro&apos;yxatdan o&apos;tkazildi — shu telefon va parol bilan ilovaga kirishi mumkin.
+        </div>
+      )}
 
       {/* Filterlar va sort */}
       <div className="px-4 py-2.5 border-b border-ink-line flex items-center gap-2 flex-wrap bg-ink-bg/50">

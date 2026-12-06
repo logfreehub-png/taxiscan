@@ -272,6 +272,10 @@ YANDEX_LIVE_REUSE_SECONDS = int(os.environ.get("YANDEX_LIVE_REUSE_SECONDS", "600
 YANDEX_LIVE_REFRESH_SECONDS = int(os.environ.get("YANDEX_LIVE_REFRESH_SECONDS", "90"))
 # Telefon xato bersa, shu marshrutga shuncha soniya qayta urinilmaydi
 YANDEX_LIVE_FAIL_SECONDS = int(os.environ.get("YANDEX_LIVE_FAIL_SECONDS", "120"))
+# Shu marshrut uchun oxirgi so'rovdan shuncha soniyadan ko'p o'tsa — bu narxni QAYTA
+# so'rash: admin paneldagi "Real narxni eslab qolish" dan eski narx berilmaydi, yangisi
+# o'lchanadi. Ekran ochiq turganda ilova har 15 s so'raydi — bu chegara undan katta bo'lsin.
+YANDEX_LIVE_SESSION_GAP = int(os.environ.get("YANDEX_LIVE_SESSION_GAP", "45"))
 
 # Payme Merchant API (kassa ma'lumotlari — business.payme.uz kabinetidan)
 PAYME_MERCHANT_ID = os.environ.get("PAYME_MERCHANT_ID", "")
