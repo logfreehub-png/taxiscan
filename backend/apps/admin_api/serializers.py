@@ -84,6 +84,72 @@ class AdminAccountSerializer(serializers.ModelSerializer):
         return user
 
 
+def normalize_uz_phone(raw) -> str:
+    """Admin kiritgan raqamni bazadagi formatga keltiradi: +998XXXXXXXXX.
+
+    909006795 / 998909006795 / +998 90 900-67-95 — hammasi +998909006795 bo'ladi.
+    Noto'g'ri bo'lsa bo'sh satr.
+    """
+    digits = "".join(ch for ch in str(raw or "") if ch.isdigit())
+    if len(digits) == 9:
+        digits = "998" + digits
+    if len(digits) == 12 and digits.startswith("998"):
+        return "+" + digits
+    return ""
+
+
+class AdminUserCreateSerializer(serializers.ModelSerializer):
+    """Admin foydalanuvchini o'zi ro'yxatdan o'tkazadi — Telegram tasdiqlash so'ralmaydi.
+
+    Mobil ilovadagi ro'yxatdan o'tish (RegisterSerializer) bilan bir xil natija:
+    username = telefon, parol, bepul sinov obunasi. Foydalanuvchi shu telefon va
+    parol bilan ilovaga kiradi (login Telegram talab qilmaydi).
+    """
+    password = serializers.CharField(write_only=True, min_length=6)
+    role = serializers.ChoiceField(choices=[("passenger", "Yo'lovchi"), ("driver", "Haydovchi")],
+                                   default="passenger")
+    full_name = serializers.CharField(read_only=True)
+
+    class Meta:
+        model = User
+        fields = ("id", "phone", "password", "first_name", "last_name", "full_name",
+                  "role", "city", "date_joined")
+        read_only_fields = ("id", "date_joined")
+        # phone: model unique tekshiruvi o'rniga validate_phone (+/+siz variantlar, tushunarli xabar)
+        extra_kwargs = {"city": {"required": False}, "phone": {"validators": []}}
+
+    def validate_phone(self, value):
+        phone = normalize_uz_phone(value)
+        if not phone:
+            raise serializers.ValidationError(
+                "Telefon raqam noto'g'ri. Masalan: +998901234567 yoki 901234567")
+        if User.objects.filter(phone__in=[phone, phone[1:]]).exists():
+            raise serializers.ValidationError("Bu telefon raqam bilan allaqachon ro'yxatdan o'tilgan.")
+        return phone
+
+    def create(self, validated_data):
+        from datetime import timedelta
+        from django.utils import timezone
+        from apps.billing.models import SubscriptionStatus, free_trial_days
+
+        password = validated_data.pop("password")
+        request = self.context.get("request")
+        user = User(
+            username=validated_data["phone"],
+            created_by=request.user if request else None,
+            **validated_data,
+        )
+        user.set_password(password)
+        user.save()
+        # Bepul sinov muddati — ilovadan ro'yxatdan o'tgandagi kabi
+        Subscription.objects.create(
+            user=user,
+            status=SubscriptionStatus.TRIAL,
+            expires_at=timezone.now() + timedelta(days=free_trial_days()),
+        )
+        return user
+
+
 class AdminUserListSerializer(serializers.ModelSerializer):
     """User ro'yxati uchun qisqartirilgan serializer."""
     full_name = serializers.CharField(read_only=True)

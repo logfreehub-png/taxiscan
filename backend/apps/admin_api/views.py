@@ -21,6 +21,7 @@ from .serializers import (
     AdminUserDetailSerializer,
     AdminTransactionSerializer,
     AdminAccountSerializer,
+    AdminUserCreateSerializer,
 )
 
 User = get_user_model()
@@ -671,3 +672,56 @@ class TrialSettingsView(APIView):
         s.free_trial_days = days
         s.save(update_fields=["free_trial_days", "updated_at"])
         return Response(_trial_json(s))
+
+
+class AdminUserCreateView(generics.CreateAPIView):
+    """Admin yo'lovchi/haydovchini o'zi ro'yxatdan o'tkazadi.
+
+    POST {"phone": "+998901234567", "password": "...", "first_name": "", "last_name": "",
+          "role": "passenger"|"driver", "city": "Tashkent"}
+    Telegram orqali telefon tasdiqlash SO'RALMAYDI (ilovadagi ro'yxatdan o'tishdan farqi).
+    Foydalanuvchi shu telefon va parol bilan ilovaga kiradi.
+    """
+    serializer_class = AdminUserCreateSerializer
+    permission_classes = [IsAdminRole]
+
+
+LIVE_MEMORY_MAX = 3600
+
+
+def _live_price_json(s):
+    return {
+        "live_price_memory_seconds": s.live_price_memory_seconds,
+        "max_seconds": LIVE_MEMORY_MAX,
+        "updated_at": s.updated_at,
+    }
+
+
+class LivePriceSettingsView(APIView):
+    """Yandex/WB/Uklon real narxini (telefondan) qancha eslab qolish.
+
+    GET   — joriy qiymat.
+    PATCH {"live_price_memory_seconds": 0} — foydalanuvchi narxni QAYTA so'raganda
+    shundan eski narx qaytarilmaydi, telefonga yangi so'rov yuboriladi
+    (0 = har yangi so'rovda yangi narx). Ekran ochiq turganda (ilova har 15 s
+    so'raydi) narx shu qidiruv davomida yangilanib turadi.
+    """
+    permission_classes = [IsAdminRole]
+
+    def get(self, request):
+        return Response(_live_price_json(SiteSetting.get_solo()))
+
+    def patch(self, request):
+        raw = request.data.get("live_price_memory_seconds")
+        try:
+            secs = int(raw)
+        except (TypeError, ValueError):
+            secs = -1
+        if isinstance(raw, bool) or not 0 <= secs <= LIVE_MEMORY_MAX:
+            return Response(
+                {"detail": f"Soniya 0 dan {LIVE_MEMORY_MAX} gacha butun son bo'lsin"},
+                status=status.HTTP_400_BAD_REQUEST)
+        s = SiteSetting.get_solo()
+        s.live_price_memory_seconds = secs
+        s.save(update_fields=["live_price_memory_seconds", "updated_at"])
+        return Response(_live_price_json(s))

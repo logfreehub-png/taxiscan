@@ -145,12 +145,50 @@ def get_quote(searcher_key, start_lat, start_lng, end_lat, end_lng,
     if not is_enabled(provider):
         return None
     key = _quote_key(searcher_key, start_lat, start_lng, end_lat, end_lng, provider, stops)
+    _forget_if_new_request(key)
     hit = cache.get(key)
     if hit == "fail":
         return None
     if hit:
         return hit  # ML arxiviga probed_at bo'yicha bir marta yoziladi
     return _fetch_and_cache(key, start_lat, start_lng, end_lat, end_lng, provider, stops)
+
+
+def _memory_seconds() -> int:
+    """Admin paneldagi "Real narxni eslab qolish" (SiteSetting), 15 s keshlanadi."""
+    val = cache.get("ylive:memory_seconds")
+    if val is None:
+        try:
+            from .models import SiteSetting
+            val = int(SiteSetting.get_solo().live_price_memory_seconds)
+        except Exception:  # baza tayyor bo'lmasa (migratsiya) — eslab qolinmaydi
+            val = 0
+        cache.set("ylive:memory_seconds", val, 15)
+    return val
+
+
+def _forget_if_new_request(key) -> None:
+    """Narx QAYTA so'ralganda eski narxni unutadi — telefonga yangi so'rov ketadi.
+
+    Ekran ochiq turganda ilova /taxi/estimate/ ni har 15 s (real narx kutilayotganda
+    har 3 s) yuboradi — bu shu qidiruvning davomi, olingan narx ishlatiladi (fonda
+    YANDEX_LIVE_REFRESH_SECONDS dan keyin yangilanadi). Oxirgi so'rovdan
+    YANDEX_LIVE_SESSION_GAP dan ko'p vaqt o'tgan bo'lsa — foydalanuvchi narxni qayta
+    so'rayapti: admin belgilagan muddatdan (live_price_memory_seconds) eski narx va
+    oldingi xato o'chiriladi.
+    ESKI: real narx 10 daqiqa (YANDEX_LIVE_REUSE_SECONDS) eslab qolinardi — qayta
+    so'ralganda ham eski narx qaytardi.
+    """
+    now = time.time()
+    last = cache.get(key + ":seen")
+    cache.set(key + ":seen", now, settings.YANDEX_LIVE_REUSE_SECONDS)
+    if last is not None and now - float(last) <= settings.YANDEX_LIVE_SESSION_GAP:
+        return
+    hit = cache.get(key)
+    if not hit:
+        return
+    if hit == "fail" or now - float(hit.get("_cached_at") or 0) > _memory_seconds():
+        cache.delete(key)
 
 
 def _quote_key(searcher_key, start_lat, start_lng, end_lat, end_lng, provider,
@@ -192,10 +230,14 @@ def _bg_fetch(key, start_lat, start_lng, end_lat, end_lng, provider, stops=None,
         if not keep_old:
             cache.set(key, "fail", settings.YANDEX_LIVE_FAIL_SECONDS)
     finally:
-        if keep_old and not quote:
+        if keep_old and not quote and cache.get(key) is not None:
             # Yangilash o'xshamadi — eski narx qoladi, keyingi urinish FAIL_SECONDS dan keyin
             cache.set(key + ":run", 1, settings.YANDEX_LIVE_FAIL_SECONDS)
         else:
+            if keep_old and not quote:
+                # Eski narx shu orada unutilgan (narx qayta so'raldi) — "xato" deb
+                # belgilaymiz, aks holda mijoz FAIL_SECONDS davomida loading'da qolardi
+                cache.set(key, "fail", settings.YANDEX_LIVE_FAIL_SECONDS)
             cache.delete(key + ":run")
 
 
@@ -211,6 +253,7 @@ def peek_or_start(searcher_key, start_lat, start_lng, end_lat, end_lng,
     if not is_enabled(provider):
         return None, "disabled"
     key = _quote_key(searcher_key, start_lat, start_lng, end_lat, end_lng, provider, stops)
+    _forget_if_new_request(key)
     hit = cache.get(key)
     if hit == "fail":
         return None, "failed"

@@ -290,6 +290,14 @@ class SiteSetting(models.Model):
         "Yangilash oynasi matni", max_length=300, blank=True, default="",
         help_text="Bo'sh bo'lsa standart matn ko'rsatiladi.",
     )
+    # Yandex/WB/Uklon real narxini (telefondan) qayta so'rovda qancha eslab qolish.
+    # ESKI: 10 daqiqa (YANDEX_LIVE_REUSE_SECONDS) — foydalanuvchi narxni qayta so'rasa
+    # eski narx qaytardi. 0 — har yangi so'rovda telefonga yangi so'rov ketadi.
+    live_price_memory_seconds = models.PositiveIntegerField(
+        "Real narxni eslab qolish (soniya)", default=0,
+        help_text="Foydalanuvchi narxni qayta so'raganda shundan eski narx berilmaydi — "
+                  "yangisi o'lchanadi. 0 = har safar yangi narx.",
+    )
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
